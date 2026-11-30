@@ -1,0 +1,28 @@
+{
+  "version": "1.0.0",
+  "place": "none",
+  "title": "Session Restore",
+  "palette": [
+    {
+      "title": "Session Restore: Restore Previous Session",
+      "command": "session-restore.restore",
+      "about": "Restore workspaces, tabs, and terminals from previous session"
+    },
+    {
+      "title": "Session Restore: Save Current Session",
+      "command": "session-restore.save",
+      "about": "Save current workspaces, tabs, and terminals to session.json"
+    },
+    {
+      "title": "Session Restore: Status & Controls",
+      "command": "mod.open",
+      "args": { "name": "session-restore" },
+      "about": "Open session restore status and manual controls"
+    }
+  ],
+  "overlay": {
+    "kind": "dialog",
+    "width": 640,
+    "height": 480
+  }
+}
