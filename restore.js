@@ -1,6 +1,6 @@
 // Restoration engine: translates Schema Version 3 session structures into herdr-app commands.
 
-import { run, spaces, panes, terminals, agents, focused, notify } from "herdr";
+import { run, spaces, panes, terminals, agents, focused, notify, shared, setShared, appHome, readTextFile, writeTextFile } from "herdr";
 import {
   isIdleShell,
   getWorkspaceKey,
@@ -31,6 +31,16 @@ export async function restoreSession(session, options = {}) {
     focused: typeof focused === "function" ? focused : () => null,
     notify: typeof notify === "function" ? notify : () => {},
   };
+
+  // Give applySessionRestore's marker persistence the real host storage APIs;
+  // without these the shared key and marker file stay unwritten.
+  if (typeof shared === "function") hostContext.shared = shared;
+  if (typeof setShared === "function") hostContext.setShared = setShared;
+  if (typeof readTextFile === "function") hostContext.readTextFile = readTextFile;
+  if (typeof writeTextFile === "function") hostContext.writeTextFile = writeTextFile;
+  try {
+    if (typeof appHome === "function") hostContext.appHomeDir = appHome();
+  } catch {}
 
   return applySessionRestore(session, { ...hostContext, ...options });
 }

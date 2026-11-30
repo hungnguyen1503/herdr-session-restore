@@ -25,6 +25,7 @@ import {
   isRestoreNeeded,
   setRestoreMarker,
   getRestoreMarker,
+  recordRestoreState,
 } from "./storage.js";
 import { restoreSession } from "./restore.js";
 
@@ -41,6 +42,18 @@ export class SessionRestore extends View {
     this.restoredOnStartup = false;
     this.tickCount = 0;
     this.isSaving = false;
+    // Diagnostic record mirrored to the shared key session-restore:state so
+    // the last startup decision is readable from outside the app.
+    this.diag = {
+      loadedAt: null,
+      previousTimestamp: null,
+      gate: null,
+      restored: null,
+      marker: null,
+      liveSpaces: null,
+      savedWorkspaces: null,
+      lastError: null,
+    };
 
     // Guard all process and file side effects during herdr-app check
     if (!checking()) {
@@ -66,6 +79,12 @@ export class SessionRestore extends View {
       cx.spawn(async (cx) => {
         try {
           const previous = await loadSession();
+          this.diag.loadedAt = Date.now();
+          this.diag.previousTimestamp =
+            previous && typeof previous.timestamp === "number" ? previous.timestamp : null;
+          this.diag.savedWorkspaces =
+            previous && Array.isArray(previous.workspaces) ? previous.workspaces.length : 0;
+
           if (previous) {
             this.savedSession = previous;
             this.lastSavedAt = previous.timestamp
@@ -75,23 +94,56 @@ export class SessionRestore extends View {
 
             if (!this.restoredOnStartup) {
               this.restoredOnStartup = true;
-              if (!(await isRestoreNeeded(previous))) {
-                this.status = "Session already restored";
-                cx.notify();
-              } else {
+
+              let outcome = null;
+              let failure = null;
+              if (await isRestoreNeeded(previous)) {
+                this.diag.gate = "needed";
                 this.status = "Restoring previous session...";
                 cx.notify();
-                await restoreSession(previous);
-                if (previous.timestamp) {
-                  await setRestoreMarker(previous.timestamp);
+                try {
+                  outcome = await restoreSession(previous);
+                } catch (err) {
+                  failure = err;
                 }
-                this.status = "Previous session restored";
+                this.status = failure
+                  ? "Restore failed"
+                  : outcome && outcome.success
+                    ? "Previous session restored"
+                    : "Restore reported failure";
+                cx.notify();
+              } else {
+                // Already applied earlier or every workspace still live: this
+                // session counts as applied, so the marker must be recorded.
+                this.diag.gate = "skipped";
+                outcome = { success: true, spacesRestored: 0, tabsRestored: 0, skipped: true };
+                this.status = "Session already restored";
                 cx.notify();
               }
+
+              // Record the marker whenever the saved session is considered
+              // applied (restored OR skipped). On restore failure the marker
+              // stays absent so the next startup retries. One failing step
+              // must never abort the rest of the bookkeeping.
+              let marker = null;
+              if (!failure && previous.timestamp) {
+                try {
+                  marker = await setRestoreMarker(previous.timestamp);
+                } catch (err) {
+                  console.warn("session-restore: failed to record startup restore marker", err);
+                }
+              }
+              this.recordRestoreOutcome(outcome, marker, failure);
             }
+          } else {
+            this.diag.gate = "no-session";
           }
         } catch (err) {
+          this.diag.lastError = String(err?.message || err);
           console.error("session-restore: startup error", err);
+        } finally {
+          this.diag.liveSpaces = this.liveSpaceCount();
+          this.flushDiagnostics();
         }
       });
 
@@ -131,6 +183,56 @@ export class SessionRestore extends View {
     } catch (err) {
       console.warn("session-restore: shutdown save failed", err);
     }
+  }
+
+  /**
+   * Number of live spaces, or null when the host is unavailable.
+   */
+  liveSpaceCount() {
+    try {
+      if (typeof spaces === "function") {
+        const list = spaces();
+        return Array.isArray(list) ? list.length : null;
+      }
+    } catch {}
+    return null;
+  }
+
+  /**
+   * Mirror the current diagnostic record into the shared store. Best effort:
+   * recordRestoreState dedupes unchanged JSON and nothing here may throw.
+   */
+  flushDiagnostics() {
+    try {
+      Promise.resolve(recordRestoreState(this.diag)).catch(() => {});
+    } catch {}
+  }
+
+  /**
+   * Fold one restore outcome into the diagnostic record and persist it.
+   *
+   * @param {{ success: boolean, spacesRestored: number, tabsRestored: number, skipped?: boolean }|null} outcome
+   * @param {object|null} marker
+   * @param {any} error
+   */
+  recordRestoreOutcome(outcome, marker, error) {
+    try {
+      if (outcome) {
+        this.diag.restored = {
+          success: Boolean(outcome.success),
+          spacesRestored: typeof outcome.spacesRestored === "number" ? outcome.spacesRestored : 0,
+          tabsRestored: typeof outcome.tabsRestored === "number" ? outcome.tabsRestored : 0,
+          skipped: Boolean(outcome.skipped),
+        };
+      }
+      if (marker && typeof marker.appliedTimestamp === "number") {
+        this.diag.marker = { appliedTimestamp: marker.appliedTimestamp };
+      }
+      if (error) {
+        this.diag.lastError = String(error?.message || error);
+      }
+    } catch {}
+    this.flushDiagnostics();
   }
 
   /**
@@ -175,8 +277,13 @@ export class SessionRestore extends View {
       this.savedSession = session;
       this.lastSavedAt = new Date().toLocaleTimeString();
       this.status = isFinalShutdown ? "Saved on shutdown" : "Auto-saved";
+      this.diag.liveSpaces = currentSpaces.length;
+      this.diag.savedWorkspaces = Array.isArray(session.workspaces) ? session.workspaces.length : 0;
+      this.flushDiagnostics();
     } catch (err) {
+      this.diag.lastError = String(err?.message || err);
       console.error("session-restore: failed to record session", err);
+      this.flushDiagnostics();
     } finally {
       this.isSaving = false;
     }
@@ -190,11 +297,21 @@ export class SessionRestore extends View {
       cx.notify();
       const session = await loadSession();
       if (session) {
-        await restoreSession(session, { force: true });
-        if (session.timestamp) {
-          await setRestoreMarker(session.timestamp, { force: true });
+        let outcome = null;
+        let failure = null;
+        try {
+          outcome = await restoreSession(session, { force: true });
+        } catch (err) {
+          failure = err;
         }
-        this.status = "Restored from session.json";
+        let marker = null;
+        if (!failure && session.timestamp) {
+          try {
+            marker = await setRestoreMarker(session.timestamp, { force: true });
+          } catch {}
+        }
+        this.recordRestoreOutcome(outcome, marker, failure);
+        this.status = failure ? "Manual restore failed" : "Restored from session.json";
       } else {
         notify({
           title: "Session Restore",
@@ -308,10 +425,20 @@ export class SessionRestore extends View {
               .on_click(async () => {
                 const session = await loadSession();
                 if (session) {
-                  await restoreSession(session, { force: true });
-                  if (session.timestamp) {
-                    await setRestoreMarker(session.timestamp, { force: true });
+                  let outcome = null;
+                  let failure = null;
+                  try {
+                    outcome = await restoreSession(session, { force: true });
+                  } catch (err) {
+                    failure = err;
                   }
+                  let marker = null;
+                  if (!failure && session.timestamp) {
+                    try {
+                      marker = await setRestoreMarker(session.timestamp, { force: true });
+                    } catch {}
+                  }
+                  this.recordRestoreOutcome(outcome, marker, failure);
                   cx.notify();
                 }
               })

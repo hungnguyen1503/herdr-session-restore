@@ -326,6 +326,9 @@ export function clearSessionDiscoveryCache() {
 
 /**
  * Discovers the active OMP session file on disk matching cwd and title.
+ * Paths already present in options.claimedSessions (normalized, lowercase)
+ * are skipped so one transcript is never handed to two panes; the caller's
+ * claims are applied at selection time, never baked into the cache.
  *
  * @param {{ cwd: string, title?: string, custom_name?: string, label?: string, name?: string }} target
  * @param {object} [options]
@@ -337,12 +340,18 @@ export async function discoverOmpSession(target, options = {}) {
   const targetCwd = target.cwd;
   const targetTitle = target.title || target.custom_name || target.label || target.name || "";
   const cacheKey = `${normalizePath(targetCwd).toLowerCase()}::${cleanTitle(targetTitle).toLowerCase()}`;
+  const claimed = options.claimedSessions instanceof Set ? options.claimedSessions : null;
+  const isClaimed = (p) => Boolean(claimed && claimed.has(normalizePath(p).toLowerCase()));
 
   const now = Date.now();
   if (!options.bypassCache && DISCOVERY_CACHE.has(cacheKey)) {
     const entry = DISCOVERY_CACHE.get(cacheKey);
     if (now - entry.timestamp < (options.ttlMs ?? DEFAULT_TTL_MS)) {
-      return entry.path;
+      // Cache hit: re-apply the current claim set without touching disk.
+      for (const p of entry.paths) {
+        if (!isClaimed(p)) return p;
+      }
+      return null;
     }
   }
 
@@ -360,7 +369,7 @@ export async function discoverOmpSession(target, options = {}) {
 
   const baseSessionsDir = options.sessionsDir || (userHome ? `${normalizePath(userHome)}/.omp/agent/sessions` : "");
   if (!baseSessionsDir || !(await pathExists(baseSessionsDir))) {
-    DISCOVERY_CACHE.set(cacheKey, { path: null, timestamp: now });
+    DISCOVERY_CACHE.set(cacheKey, { paths: [], timestamp: now });
     return null;
   }
 
@@ -378,7 +387,7 @@ export async function discoverOmpSession(target, options = {}) {
     }
   }
 
-  let bestMatch = null;
+  const matches = [];
   let readCount = 0;
 
   const scanDir = async (dirPath) => {
@@ -410,20 +419,11 @@ export async function discoverOmpSession(target, options = {}) {
           const match = scoreOmpSessionMatch(header, target);
 
           if (match.score > 0) {
-            const timestamp = match.timestamp || mtimeMs || 0;
-            const candidate = {
+            matches.push({
               path: normalizePath(fullPath),
               score: match.score,
-              timestamp,
-            };
-
-            if (!bestMatch) {
-              bestMatch = candidate;
-            } else if (candidate.score > bestMatch.score) {
-              bestMatch = candidate;
-            } else if (candidate.score === bestMatch.score && candidate.timestamp > bestMatch.timestamp) {
-              bestMatch = candidate;
-            }
+              timestamp: match.timestamp || mtimeMs || 0,
+            });
           }
         } catch {
           // File read error
@@ -438,7 +438,7 @@ export async function discoverOmpSession(target, options = {}) {
     await scanDir(dir);
   }
 
-  if (!bestMatch) {
+  if (matches.length === 0) {
     try {
       const topEntries = await fs.readdir(baseSessionsDir, { withFileTypes: true });
       for (const ent of topEntries) {
@@ -446,7 +446,7 @@ export async function discoverOmpSession(target, options = {}) {
           const subDir = path.join(baseSessionsDir, ent.name);
           if (!candidateDirs.includes(subDir)) {
             await scanDir(subDir);
-            if (bestMatch && bestMatch.score >= 150) {
+            if (matches.some((m) => m.score >= 150)) {
               break;
             }
           }
@@ -459,9 +459,25 @@ export async function discoverOmpSession(target, options = {}) {
     options.report.readCount = readCount;
   }
 
-  const resultPath = bestMatch ? bestMatch.path : null;
-  DISCOVERY_CACHE.set(cacheKey, { path: resultPath, timestamp: now });
-  return resultPath;
+  // Best-first ordering: higher score wins, then newest.
+  matches.sort((a, b) => b.score - a.score || b.timestamp - a.timestamp);
+
+  // De-duplicate paths while preserving the best-first order.
+  const orderedPaths = [];
+  const seenPaths = new Set();
+  for (const m of matches) {
+    const key = m.path.toLowerCase();
+    if (seenPaths.has(key)) continue;
+    seenPaths.add(key);
+    orderedPaths.push(m.path);
+  }
+
+  DISCOVERY_CACHE.set(cacheKey, { paths: orderedPaths, timestamp: now });
+
+  for (const p of orderedPaths) {
+    if (!isClaimed(p)) return p;
+  }
+  return null;
 }
 
 /**
@@ -475,13 +491,27 @@ export async function discoverOmpSession(target, options = {}) {
  * @returns {Promise<object|null>}
  */
 export async function resolveAgentSession(pane, terminal, agentEntry, agentKind, options = {}) {
+  // Record a session path the moment this pane is given it, so later panes in
+  // the same capture skip it (options.claimedSessions is a Set owned by
+  // captureSession). No-op when no claim set is threaded through.
+  const claim = (value) => {
+    const set = options && options.claimedSessions;
+    if (set && typeof set.add === "function" && typeof value === "string" && value) {
+      set.add(normalizePath(value).toLowerCase());
+    }
+    return value;
+  };
+
   if (pane?.agent_session && typeof pane.agent_session === "object") {
+    claim(pane.agent_session.value);
     return pane.agent_session;
   }
   if (terminal?.agent_session && typeof terminal.agent_session === "object") {
+    claim(terminal.agent_session.value);
     return terminal.agent_session;
   }
   if (agentEntry?.agent_session && typeof agentEntry.agent_session === "object") {
+    claim(agentEntry.agent_session.value);
     return agentEntry.agent_session;
   }
 
@@ -497,20 +527,22 @@ export async function resolveAgentSession(pane, terminal, agentEntry, agentKind,
       if (Array.isArray(argv)) {
         const resumeIdx = argv.findIndex(a => a === "--restore" || a === "--resume");
         if (resumeIdx !== -1 && argv[resumeIdx + 1]) {
+          const value = claim(argv[resumeIdx + 1]);
           return {
             source: "herdr:omp",
             agent: "omp",
             kind: "path",
-            value: argv[resumeIdx + 1],
+            value,
           };
         }
         const jsonlArg = argv.find(a => typeof a === "string" && a.endsWith(".jsonl"));
         if (jsonlArg) {
+          const value = claim(jsonlArg);
           return {
             source: "herdr:omp",
             agent: "omp",
             kind: "path",
-            value: jsonlArg,
+            value,
           };
         }
       }
@@ -536,7 +568,7 @@ export async function resolveAgentSession(pane, terminal, agentEntry, agentKind,
       source: "herdr:omp",
       agent: "omp",
       kind: "path",
-      value: discoveredPath || null,
+      value: claim(discoveredPath) || null,
     };
   }
 
@@ -804,6 +836,13 @@ export async function captureSession(
 
   const activeSpaceIndex = Math.max(0, spaces.findIndex(s => s.active));
 
+  // Session paths claimed during this capture; pass an explicit Set via
+  // options.claimedSessions to share claims across captures.
+  const claimedSessions = options.claimedSessions instanceof Set
+    ? options.claimedSessions
+    : new Set();
+  const paneOptions = { ...options, claimedSessions };
+
   const workspaces = [];
   for (let sIdx = 0; sIdx < spaces.length; sIdx++) {
     const space = spaces[sIdx];
@@ -850,7 +889,7 @@ export async function captureSession(
           const agentEntry = p.terminal ? agentMap.get(p.terminal) : null;
 
           const agentKind = detectAgent(p, term, agentEntry);
-          const agentSession = await resolveAgentSession(p, term, agentEntry, agentKind, options);
+          const agentSession = await resolveAgentSession(p, term, agentEntry, agentKind, paneOptions);
           const argv = resolveEffectiveArgv(p, term, agentKind, agentSession);
           const cwd = p.cwd || term?.cwd || space.folder || "";
           const label = resolveEffectiveLabel(p, term, agentEntry);
@@ -1130,6 +1169,35 @@ export function reconcileSessionWithSnapshot(session, snapshot) {
 
 export const RESTORE_MARKER_SHARED_KEY = "session-restore:marker";
 export const RESTORE_MARKER_FILENAME = "session-restore-marker.json";
+export const RESTORE_STATE_SHARED_KEY = "session-restore:state";
+
+let lastRestoreStateJson = "";
+
+/**
+ * Persists the startup/tick diagnostic record to the shared store under
+ * `session-restore:state`. Writes only when the JSON changed, and never
+ * throws: observability must not break the mod.
+ *
+ * @param {object} state
+ * @param {object} [options] { setShared, force }
+ * @returns {Promise<boolean>} whether a write happened
+ */
+export async function recordRestoreState(state, options = {}) {
+  try {
+    const json = JSON.stringify(state ?? null);
+    if (!options.force && json === lastRestoreStateJson) {
+      return false;
+    }
+    const putShared = typeof options.setShared === "function" ? options.setShared : null;
+    if (putShared) {
+      putShared(RESTORE_STATE_SHARED_KEY, json);
+    }
+    lastRestoreStateJson = json;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 let inMemoryRestoreMarker = null;
 
@@ -1150,11 +1218,19 @@ export function getRestoreMarkerPath(baseDir) {
  * @returns {Promise<{ appliedTimestamp: number, sessionTimestamp: number, restoredAt: number, version: number }|null>}
  */
 export async function getRestoreMarker(options = {}) {
-  // 1. Try shared store
+  // 1. Try shared store. The host serializes setShared values, so after a
+  // restart shared() may hand back a JSON string instead of the object.
   try {
-    const getShared = typeof options.shared === "function" ? options.shared : (typeof shared === "function" ? shared : null);
+    const getShared = typeof options.shared === "function" ? options.shared : null;
     if (getShared) {
-      const s = getShared(RESTORE_MARKER_SHARED_KEY);
+      let s = getShared(RESTORE_MARKER_SHARED_KEY);
+      if (typeof s === "string") {
+        try {
+          s = JSON.parse(s);
+        } catch {
+          s = null;
+        }
+      }
       if (s && typeof s === "object") {
         return s;
       }
@@ -1166,12 +1242,17 @@ export async function getRestoreMarker(options = {}) {
     return inMemoryRestoreMarker;
   }
 
-  // 3. Try reading marker file from disk
+  // 3. Try reading marker file: host readTextFile when injected, else fs.
   const markerPath = options.markerPath || getRestoreMarkerPath(options.appHomeDir);
   if (markerPath) {
     try {
-      if (typeof fs.readFile === "function" && (await pathExists(markerPath))) {
-        const raw = await fs.readFile(markerPath, "utf8");
+      let raw = null;
+      if (typeof options.readTextFile === "function") {
+        raw = await options.readTextFile(markerPath);
+      } else if (typeof fs.readFile === "function" && (await pathExists(markerPath))) {
+        raw = await fs.readFile(markerPath, "utf8");
+      }
+      if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === "object") {
           inMemoryRestoreMarker = parsed;
@@ -1202,14 +1283,20 @@ export async function setRestoreMarker(sessionTimestamp, options = {}) {
 
   inMemoryRestoreMarker = marker;
 
-  // Guard side effects during herdr-app check
-  const isChecking = typeof options.checking === "function" ? options.checking() : (typeof checking === "function" && checking());
+  // Only an explicit options.checking() from the caller suppresses the
+  // persistence below. The bare herdr `checking()` global is not importable
+  // in this module (Node tests load it directly) and, during a real app
+  // start, checking() is false — init() already gates every startup call
+  // site on it, so refusing the write here on a stale/ambient "checking"
+  // reading could only ever lose the marker (the live bug: the marker file
+  // and shared key never appeared across deploys).
+  const isChecking = typeof options.checking === "function" && options.checking();
   if (isChecking && !options.force) {
     return marker;
   }
 
   try {
-    const putShared = typeof options.setShared === "function" ? options.setShared : (typeof setShared === "function" ? setShared : null);
+    const putShared = typeof options.setShared === "function" ? options.setShared : null;
     if (putShared) {
       putShared(RESTORE_MARKER_SHARED_KEY, marker);
     }
@@ -1217,13 +1304,33 @@ export async function setRestoreMarker(sessionTimestamp, options = {}) {
 
   const markerPath = options.markerPath || getRestoreMarkerPath(options.appHomeDir);
   if (markerPath) {
+    const text = JSON.stringify(marker, null, 2);
     try {
-      if (typeof fs.writeFile === "function") {
+      if (typeof options.writeTextFile === "function") {
+        // Host storage API with optimistic concurrency, same pattern as
+        // saveSession: pass the current content as the write condition.
+        let existing = null;
+        try {
+          existing = typeof options.readTextFile === "function"
+            ? await options.readTextFile(markerPath)
+            : null;
+        } catch {
+          existing = null;
+        }
+        try {
+          await options.writeTextFile(markerPath, text, existing);
+        } catch {
+          const fresh = typeof options.readTextFile === "function"
+            ? await options.readTextFile(markerPath).catch(() => null)
+            : null;
+          await options.writeTextFile(markerPath, text, fresh);
+        }
+      } else if (typeof fs.writeFile === "function") {
         const dir = path.dirname(markerPath);
         if (typeof fs.mkdir === "function" && !(await pathExists(dir))) {
           await fs.mkdir(dir, { recursive: true });
         }
-        await fs.writeFile(markerPath, JSON.stringify(marker, null, 2));
+        await fs.writeFile(markerPath, text);
       }
     } catch (err) {
       console.warn("session-restore: failed to persist restore marker", err);
@@ -1241,7 +1348,7 @@ export async function setRestoreMarker(sessionTimestamp, options = {}) {
 export async function clearRestoreMarker(options = {}) {
   inMemoryRestoreMarker = null;
   try {
-    const putShared = typeof options.setShared === "function" ? options.setShared : (typeof setShared === "function" ? setShared : null);
+    const putShared = typeof options.setShared === "function" ? options.setShared : null;
     if (putShared) {
       putShared(RESTORE_MARKER_SHARED_KEY, null);
     }
@@ -1252,6 +1359,16 @@ export async function clearRestoreMarker(options = {}) {
     try {
       if (typeof fs.unlink === "function" && (await pathExists(markerPath))) {
         await fs.unlink(markerPath);
+      }
+    } catch {}
+    try {
+      // Host file stores may not allow deletion; neutralizing the content is
+      // equivalent because getRestoreMarker rejects non-object JSON.
+      if (typeof options.writeTextFile === "function") {
+        const existing = typeof options.readTextFile === "function"
+          ? await options.readTextFile(markerPath).catch(() => null)
+          : null;
+        await options.writeTextFile(markerPath, "null", existing);
       }
     } catch {}
   }

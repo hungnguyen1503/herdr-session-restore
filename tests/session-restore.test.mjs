@@ -30,8 +30,10 @@ import {
   setRestoreMarker,
   clearRestoreMarker,
   applySessionRestore,
+  recordRestoreState,
   RESTORE_MARKER_SHARED_KEY,
   RESTORE_MARKER_FILENAME,
+  RESTORE_STATE_SHARED_KEY,
 } from "../model.js";
 
 test("isIdleShell correctly identifies shell binaries", () => {
@@ -1191,3 +1193,247 @@ test("the marker blocks automatic restore on re-init but not a manual restore", 
   assert.equal(createdCount, 1);
 });
 
+
+test("discoverOmpSession skips claimed session paths and returns the next-best candidate", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-omp-claims-${Date.now()}`);
+  const slugDir = path.join(tmpBase, "-claimrepo");
+  fs.mkdirSync(slugDir, { recursive: true });
+  t.after(() => {
+    try {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    } catch {}
+    clearSessionDiscoveryCache();
+  });
+
+  const homeDir = "C:/Users/testuser";
+  const repo = "C:/Users/testuser/claimrepo";
+
+  const mkFile = (name, ts) => {
+    const file = path.join(slugDir, name);
+    const content =
+      JSON.stringify({ type: "title", v: 1, title: `Claim task ${ts}` }) + "\n" +
+      JSON.stringify({ type: "session", version: 3, id: `uuid-${ts}`, cwd: repo, timestamp: ts }) + "\n";
+    fs.writeFileSync(file, content, "utf8");
+    return file;
+  };
+  const fileOld = mkFile("2026-11-30T01-00-00-000Z_uuid-old.jsonl", "2026-11-30T01:00:00.000Z");
+  const fileNew = mkFile("2026-11-30T02-00-00-000Z_uuid-new.jsonl", "2026-11-30T02:00:00.000Z");
+
+  const baseOpts = { sessionsDir: tmpBase, homeDir, bypassCache: true };
+
+  // No claims: newest session in the cwd wins.
+  const first = await discoverOmpSession({ cwd: repo }, baseOpts);
+  assert.equal(normalizePath(first), normalizePath(fileNew));
+
+  // Newest claimed: discovery falls back to the next-best candidate.
+  const claimedNew = new Set([normalizePath(fileNew).toLowerCase()]);
+  const second = await discoverOmpSession({ cwd: repo }, { ...baseOpts, claimedSessions: claimedNew });
+  assert.equal(normalizePath(second), normalizePath(fileOld));
+
+  // Every candidate claimed: null, so the pane degrades to a bare ["omp"].
+  const claimedBoth = new Set([
+    normalizePath(fileNew).toLowerCase(),
+    normalizePath(fileOld).toLowerCase(),
+  ]);
+  const third = await discoverOmpSession({ cwd: repo }, { ...baseOpts, claimedSessions: claimedBoth });
+  assert.equal(third, null);
+
+  // The claim filter also applies on cache hits: the cache stores the full
+  // ordered candidate list, not a single frozen answer.
+  clearSessionDiscoveryCache();
+  const cachedOpts = { sessionsDir: tmpBase, homeDir };
+  const c1 = await discoverOmpSession({ cwd: repo, title: "Unrelated" }, cachedOpts);
+  assert.equal(normalizePath(c1), normalizePath(fileNew));
+  const c2 = await discoverOmpSession(
+    { cwd: repo, title: "Unrelated" },
+    { ...cachedOpts, claimedSessions: claimedNew },
+  );
+  assert.equal(normalizePath(c2), normalizePath(fileOld));
+});
+
+test("captureSession never hands the same OMP session file to two panes", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-omp-dupcapture-${Date.now()}`);
+  const slugDir = path.join(tmpBase, "-duprepo");
+  fs.mkdirSync(slugDir, { recursive: true });
+  t.after(() => {
+    try {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    } catch {}
+    clearSessionDiscoveryCache();
+  });
+
+  const homeDir = "C:/Users/testuser";
+  const repo = "C:/Users/testuser/duprepo";
+
+  const mkFile = (name, ts) => {
+    const file = path.join(slugDir, name);
+    const content =
+      JSON.stringify({ type: "title", v: 1, title: `Task ${ts}` }) + "\n" +
+      JSON.stringify({ type: "session", version: 3, id: `uuid-${ts}`, cwd: repo, timestamp: ts }) + "\n";
+    fs.writeFileSync(file, content, "utf8");
+    return file;
+  };
+  const fileOld = mkFile("2026-11-30T01-00-00-000Z_uuid-a.jsonl", "2026-11-30T01:00:00.000Z");
+  const fileNew = mkFile("2026-11-30T02-00-00-000Z_uuid-b.jsonl", "2026-11-30T02:00:00.000Z");
+
+  // Three live omp panes share one cwd and match only on the exact-cwd rule,
+  // so before the claim fix every pane pinned the same newest transcript
+  // (the store.json bug: bunny-chief-2 and bunny-chief-1 both restored
+  // 2026-11-30T04-08-08-558Z_01a22aa3....jsonl).
+  const dupSpaces = [
+    { id: "s1", custom_name: "alpha", folder: repo, tabs: [{ id: "t1", name: "pane-one" }] },
+    { id: "s2", custom_name: "beta", folder: repo, tabs: [{ id: "t2", name: "pane-two" }] },
+    { id: "s3", custom_name: "gamma", folder: repo, tabs: [{ id: "t3", name: "pane-three" }] },
+  ];
+  const dupPanes = [
+    { pane: "1", tab: "t1", terminal: "term-1", cwd: repo },
+    { pane: "1", tab: "t2", terminal: "term-2", cwd: repo },
+    { pane: "1", tab: "t3", terminal: "term-3", cwd: repo },
+  ];
+  const dupTerminals = [
+    { address: "term-1", foreground: { name: "omp.exe" } },
+    { address: "term-2", foreground: { name: "omp.exe" } },
+    { address: "term-3", foreground: { name: "omp.exe" } },
+  ];
+
+  const session = await captureSession(
+    dupSpaces,
+    dupPanes,
+    dupTerminals,
+    null,
+    [],
+    { sessionsDir: tmpBase, homeDir, bypassCache: true },
+  );
+
+  assert.equal(session.workspaces.length, 3);
+  const argvs = session.workspaces.map((ws) => ws.tabs[0].panes["1"].argv);
+  const restorePaths = argvs
+    .filter((argv) => argv.includes("--restore"))
+    .map((argv) => argv[argv.length - 1]);
+  assert.equal(restorePaths.length, 2, "Exactly two panes may claim a transcript");
+  assert.notEqual(
+    normalizePath(restorePaths[0]).toLowerCase(),
+    normalizePath(restorePaths[1]).toLowerCase(),
+    "Claimed transcripts must be distinct",
+  );
+  const claimed = new Set(restorePaths.map((p) => normalizePath(p).toLowerCase()));
+  assert.ok(claimed.has(normalizePath(fileNew).toLowerCase()));
+  assert.ok(claimed.has(normalizePath(fileOld).toLowerCase()));
+  assert.deepEqual(argvs[2], ["omp"], "The pane with no remaining candidate launches bare omp");
+});
+
+test("setRestoreMarker persists through injected host storage APIs and getRestoreMarker reads them back", async () => {
+  // Model.js cannot import herdr, so the host storage APIs arrive through
+  // options (storage.js injects them). Verify that seam directly.
+  await clearRestoreMarker({});
+
+  const fakeHome = "C:/Users/testuser/AppData/herdr";
+  const writes = [];
+  const sharedStore = {};
+  const opts = {
+    appHomeDir: fakeHome,
+    shared: (key) => sharedStore[key],
+    setShared: (key, value) => {
+      sharedStore[key] = value;
+    },
+    readTextFile: async (p) => {
+      const hits = writes.filter((w) => w.path === p);
+      return hits.length ? hits[hits.length - 1].text : null;
+    },
+    writeTextFile: async (p, text) => {
+      writes.push({ path: p, text });
+      return null;
+    },
+  };
+
+  const sessionTimestamp = 1732953000000;
+  const marker = await setRestoreMarker(sessionTimestamp, opts);
+  assert.equal(marker.appliedTimestamp, sessionTimestamp);
+
+  const expectedPath = `${fakeHome}/${RESTORE_MARKER_FILENAME}`;
+  assert.equal(writes.length, 1, "Marker file must be written once through the host API");
+  assert.equal(writes[0].path, expectedPath);
+  assert.equal(JSON.parse(writes[0].text).sessionTimestamp, sessionTimestamp);
+  assert.equal(sharedStore[RESTORE_MARKER_SHARED_KEY].appliedTimestamp, sessionTimestamp);
+
+  // Read back through the same injected seam.
+  const reread = await getRestoreMarker(opts);
+  assert.equal(reread.appliedTimestamp, sessionTimestamp);
+
+  // After a host restart the shared store hands back the serialized string.
+  const viaString = await getRestoreMarker({
+    shared: () => JSON.stringify({ appliedTimestamp: 42 }),
+  });
+  assert.equal(viaString.appliedTimestamp, 42);
+
+  // The persisted marker gates automatic restore for applied and older
+  // sessions but never for newer ones.
+  const session = { workspaces: [{ name: "ws-1" }], timestamp: sessionTimestamp };
+  assert.equal(await isRestoreNeeded(session, opts), false);
+  assert.equal(await isRestoreNeeded({ ...session, timestamp: sessionTimestamp - 5000 }, opts), false);
+  assert.equal(await isRestoreNeeded({ ...session, timestamp: sessionTimestamp + 5000 }, opts), true);
+
+  // Clearing neutralizes both stores; host file stores that cannot delete
+  // get a "null" payload which the reader rejects.
+  await clearRestoreMarker(opts);
+  assert.equal(sharedStore[RESTORE_MARKER_SHARED_KEY], null);
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].text, "null");
+  assert.equal(await getRestoreMarker(opts), null);
+  assert.equal(await isRestoreNeeded(session, opts), true, "No ambient checking() may suppress the marker write");
+});
+
+test("recordRestoreState writes session-restore:state once per change and never throws", async () => {
+  const puts = [];
+  const opts = {
+    setShared: (key, value) => {
+      puts.push([key, value]);
+    },
+  };
+  const state = {
+    loadedAt: 1,
+    previousTimestamp: 2,
+    gate: "needed",
+    restored: { success: true, spacesRestored: 7, tabsRestored: 9, skipped: false },
+    marker: { appliedTimestamp: 2 },
+    liveSpaces: 7,
+    savedWorkspaces: 7,
+    lastError: null,
+  };
+
+  const wrote = await recordRestoreState(state, opts);
+  assert.equal(wrote, true);
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0][0], "session-restore:state");
+  assert.equal(RESTORE_STATE_SHARED_KEY, "session-restore:state");
+  assert.deepEqual(JSON.parse(puts[0][1]), state);
+
+  // Identical record on a later tick: no redundant shared-store write.
+  const again = await recordRestoreState({ ...state }, opts);
+  assert.equal(again, false);
+  assert.equal(puts.length, 1);
+
+  // A changed field writes again.
+  const changed = await recordRestoreState({ ...state, liveSpaces: 8 }, opts);
+  assert.equal(changed, true);
+  assert.equal(puts.length, 2);
+
+  // A hostile host must not be able to throw out of the tick path, and a
+  // failed put must not poison the dedupe cache: the same record is retried.
+  let threw = false;
+  let result;
+  try {
+    result = await recordRestoreState({ ...state, liveSpaces: 9 }, {
+      setShared: () => {
+        throw new Error("host gone");
+      },
+    });
+  } catch {
+    threw = true;
+  }
+  assert.equal(threw, false, "recordRestoreState must never throw out");
+  assert.equal(result, false);
+
+  const retry = await recordRestoreState({ ...state, liveSpaces: 9 }, opts);
+  assert.equal(retry, true, "A failed write is retried on the next flush");
+});

@@ -1,7 +1,16 @@
 // Storage layer for session persistence and snapshots.
 
 import { appHome, home, readTextFile, writeTextFile, exec, window, shared, setShared, checking } from "herdr";
-import { isValidSession, isIdleShell, dedupeWorkspaces } from "./model.js";
+import {
+  isValidSession,
+  isIdleShell,
+  dedupeWorkspaces,
+  getRestoreMarker as modelGetRestoreMarker,
+  setRestoreMarker as modelSetRestoreMarker,
+  clearRestoreMarker as modelClearRestoreMarker,
+  isRestoreNeeded as modelIsRestoreNeeded,
+  recordRestoreState as modelRecordRestoreState,
+} from "./model.js";
 
 export {
   cleanTitle,
@@ -14,12 +23,47 @@ export {
   dedupeWorkspaces,
   RESTORE_MARKER_SHARED_KEY,
   RESTORE_MARKER_FILENAME,
+  RESTORE_STATE_SHARED_KEY,
   getRestoreMarkerPath,
-  getRestoreMarker,
-  setRestoreMarker,
-  clearRestoreMarker,
-  isRestoreNeeded,
 } from "./model.js";
+
+/**
+ * model.js cannot import "herdr" (Node tests load it directly), so without
+ * this injection the restore marker would never reach the shared store or the
+ * app-home marker file in the live host — the exact cause of the marker being
+ * absent across deploys. Callers' own options always win over the defaults.
+ */
+function hostMarkerDefaults() {
+  const defaults = {};
+  try {
+    if (typeof appHome === "function") defaults.appHomeDir = appHome();
+  } catch {}
+  if (typeof shared === "function") defaults.shared = shared;
+  if (typeof setShared === "function") defaults.setShared = setShared;
+  if (typeof readTextFile === "function") defaults.readTextFile = readTextFile;
+  if (typeof writeTextFile === "function") defaults.writeTextFile = writeTextFile;
+  return defaults;
+}
+
+export async function getRestoreMarker(options = {}) {
+  return modelGetRestoreMarker({ ...hostMarkerDefaults(), ...options });
+}
+
+export async function setRestoreMarker(sessionTimestamp, options = {}) {
+  return modelSetRestoreMarker(sessionTimestamp, { ...hostMarkerDefaults(), ...options });
+}
+
+export async function clearRestoreMarker(options = {}) {
+  return modelClearRestoreMarker({ ...hostMarkerDefaults(), ...options });
+}
+
+export async function isRestoreNeeded(session, options = {}) {
+  return modelIsRestoreNeeded(session, { ...hostMarkerDefaults(), ...options });
+}
+
+export async function recordRestoreState(state, options = {}) {
+  return modelRecordRestoreState(state, { ...hostMarkerDefaults(), ...options });
+}
 
 const LOCAL_STORAGE_KEY = "herdr_session_backup";
 
