@@ -128,7 +128,11 @@ export class SessionRestore extends View {
               let marker = null;
               if (!failure && previous.timestamp) {
                 try {
-                  marker = await setRestoreMarker(previous.timestamp);
+                  marker = await setRestoreMarker(previous.timestamp, {
+                    appliedWorkspaces: Array.isArray(previous.workspaces)
+                      ? previous.workspaces.length
+                      : 0,
+                  });
                 } catch (err) {
                   console.warn("session-restore: failed to record startup restore marker", err);
                 }
@@ -307,7 +311,10 @@ export class SessionRestore extends View {
         let marker = null;
         if (!failure && session.timestamp) {
           try {
-            marker = await setRestoreMarker(session.timestamp, { force: true });
+            marker = await setRestoreMarker(session.timestamp, {
+              force: true,
+              appliedWorkspaces: Array.isArray(session.workspaces) ? session.workspaces.length : 0,
+            });
           } catch {}
         }
         this.recordRestoreOutcome(outcome, marker, failure);
@@ -435,7 +442,12 @@ export class SessionRestore extends View {
                   let marker = null;
                   if (!failure && session.timestamp) {
                     try {
-                      marker = await setRestoreMarker(session.timestamp, { force: true });
+                      marker = await setRestoreMarker(session.timestamp, {
+                        force: true,
+                        appliedWorkspaces: Array.isArray(session.workspaces)
+                          ? session.workspaces.length
+                          : 0,
+                      });
                     } catch {}
                   }
                   this.recordRestoreOutcome(outcome, marker, failure);

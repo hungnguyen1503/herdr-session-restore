@@ -1,6 +1,6 @@
 // Storage layer for session persistence and snapshots.
 
-import { appHome, home, readTextFile, writeTextFile, exec, window, shared, setShared, checking } from "herdr";
+import { appHome, home, readTextFile, writeTextFile, exec, window, shared, setShared, checking, spaces } from "herdr";
 import {
   isValidSession,
   isIdleShell,
@@ -42,6 +42,17 @@ function hostMarkerDefaults() {
   if (typeof setShared === "function") defaults.setShared = setShared;
   if (typeof readTextFile === "function") defaults.readTextFile = readTextFile;
   if (typeof writeTextFile === "function") defaults.writeTextFile = writeTextFile;
+  // Fix 2 support: isRestoreNeeded must see the live space count so a stale
+  // marker cannot skip restoration into an empty host after a power cycle.
+  if (typeof spaces === "function") {
+    defaults.spaces = () => {
+      try {
+        return spaces();
+      } catch {
+        return null;
+      }
+    };
+  }
   return defaults;
 }
 

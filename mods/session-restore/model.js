@@ -1274,6 +1274,13 @@ export async function setRestoreMarker(sessionTimestamp, options = {}) {
     restoredAt: Date.now(),
     version: 1,
   };
+  // appliedWorkspaces records how many workspaces this session carried when
+  // it was marked applied. isRestoreNeeded only honours the empty-host
+  // escape for markers that recorded it, so a marker written by hand or by
+  // an older build cannot be second-guessed into a duplicate restore storm.
+  if (typeof options.appliedWorkspaces === "number") {
+    marker.appliedWorkspaces = options.appliedWorkspaces;
+  }
 
   inMemoryRestoreMarker = marker;
 
@@ -1390,10 +1397,313 @@ export async function isRestoreNeeded(session, options = {}) {
       typeof marker.appliedTimestamp === "number" &&
       marker.appliedTimestamp >= session.timestamp
     ) {
+      // Fix 2: the marker only proves the session was APPLIED once, not
+      // that the spaces still exist. A real power cycle keeps the marker
+      // but loses every space (host boots to zero or one pristine space),
+      // so a marker-skip is only honoured while the live host actually
+      // carries at least as many spaces as the applied session. Markers
+      // recorded by callers that never counted the workspaces (older
+      // builds, direct test writes) keep the plain marker behaviour.
+      const getSpaces =
+        typeof options.spaces === "function" &&
+        typeof marker.appliedWorkspaces === "number"
+          ? options.spaces
+          : null;
+      if (getSpaces) {
+        let liveCount = null;
+        try {
+          const liveList = getSpaces();
+          liveCount = Array.isArray(liveList) ? liveList.length : null;
+        } catch {
+          liveCount = null;
+        }
+        if (liveCount !== null) {
+          const savedCount = Math.max(session.workspaces.length, marker.appliedWorkspaces);
+          if (liveCount === 0) return true;
+          if (savedCount > liveCount) return true;
+        }
+      }
       return false;
     }
   }
   return true;
+}
+
+/**
+ * Normalize a live/saved tab name for identity comparison.
+ */
+function tabNameId(value) {
+  if (!value || typeof value !== "string") return null;
+  const cleaned = cleanTitle(value).toLowerCase();
+  return cleaned || null;
+}
+
+/**
+ * Normalize a folder for identity comparison: lowercased, native-ish
+ * separators collapsed, trailing slashes trimmed.
+ */
+function tabFolderId(cwd) {
+  if (!cwd || typeof cwd !== "string") return null;
+  const norm = normalizePath(cwd).toLowerCase();
+  return norm.replace(/\/+$/, "") || null;
+}
+
+/**
+ * Canonical agent program name for comparing a saved launch argv with a
+ * live detected agent: "omp", "antigravity", or null for plain shells and
+ * other programs.
+ */
+function agentProgramFromArgv(argv) {
+  if (!Array.isArray(argv) || argv.length === 0) return null;
+  const base = String(argv[0] || "")
+    .trim()
+    .split(/[\/\\]/)
+    .pop()
+    .toLowerCase()
+    .replace(/\.exe$/, "");
+  if (base === "omp") return "omp";
+  if (base === "agy" || base === "antigravity") return "antigravity";
+  return null;
+}
+
+/**
+ * Canonicalize detectAgent()'s answer for tab identity: bare "omp" /
+ * "antigravity" programs, and null for everything else - including the
+ * absolute nu.exe paths detectAgent returns for plain shells (the same
+ * live-host noise that forced agentKind out of the workspace key).
+ */
+function agentProgramFromDetected(agent) {
+  if (!agent || typeof agent !== "string") return null;
+  const base = agent
+    .trim()
+    .split(/[\/\\]/)
+    .pop()
+    .toLowerCase()
+    .replace(/\.exe$/, "");
+  if (base === "omp") return "omp";
+  if (base === "agy" || base === "antigravity") return "antigravity";
+  return null;
+}
+
+/**
+ * True only when BOTH safety facts hold for a live tab: its terminal runs
+ * no agent and shows a plain idle shell, AND the terminal record exposes
+ * scrollback counters that are empty (turn / scroll.total). If the host
+ * gives no way to establish that, returns false and the tab is never
+ * closed.
+ */
+function isPristineIdleTab(tab, panesList, termList, agentList) {
+  const p = (panesList || []).find((x) => x.tab === tab.id);
+  if (!p) return false;
+  const term = p.terminal ? (termList || []).find((t) => t.address === p.terminal) : null;
+  if (!term) return false;
+  const ag = p.terminal ? (agentList || []).find((a) => a.address === p.terminal) : null;
+  if (ag || detectAgent(p, term, ag)) return false;
+  const fgName = term.foreground?.name || p.program?.name || term.program?.name || p.app;
+  if (!fgName || !isIdleShell(fgName)) return false;
+  const st = term.status?.state;
+  if (st && st !== "idle") return false;
+  const scrollKnown =
+    typeof term.turn === "number" || typeof term.scroll?.total === "number";
+  if (!scrollKnown) return false;
+  if (typeof term.turn === "number" && term.turn > 0) return false;
+  if (typeof term.scroll?.total === "number" && term.scroll.total > 0) return false;
+  return true;
+}
+
+/**
+ * Fix 1: the saved space matched a LIVE space, but a key match alone used
+ * to skip it wholesale - losing every tab when a power cycle left only one
+ * pristine idle shell in it (measured live: chief-of-staff's three OMP tabs
+ * were skipped because only the workspace key matched). Reconcile tab by
+ * tab: create missing tabs with tab.new {folder,name,argv,space} in saved
+ * order, carry split panes via terminal.open place:"right", and only ever
+ * close a live tab when it is the space's FIRST tab, provably pristine
+ * idle, and the saved first tab has a program to start (new tab created
+ * and verified before the close). Existing live tabs are never renamed or
+ * closed otherwise. Hard cap: never create more tabs than the saved
+ * workspace contains.
+ *
+ * Tab equivalence, in order:
+ *   1. exact user-name identity (cleaned lowercased custom_name/name);
+ *   2. class-aware identity - an agent tab matches a live tab running the
+ *      same agent (or at the same folder); an unnamed shell tab matches a
+ *      live shell tab at the same folder. OMP title churn therefore falls
+ *      back to agent+folder and never re-creates a running tab;
+ *   3. otherwise the saved tab is created.
+ *
+ * @returns {{ created: number, closedIdle: boolean }}
+ */
+function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
+  const tabs = Array.isArray(ws.tabs) ? ws.tabs : [];
+  const liveTabs = Array.isArray(space.tabs) ? space.tabs : [];
+  if (tabs.length === 0) return { created: 0, closedIdle: false };
+
+  const panesList = Array.isArray(liveContext.panes) ? liveContext.panes : [];
+  const termList = Array.isArray(liveContext.terminals) ? liveContext.terminals : [];
+  const agentList = Array.isArray(liveContext.agents) ? liveContext.agents : [];
+
+  const firstPaneOf = (tab) => {
+    const keys = tab?.panes ? Object.keys(tab.panes) : [];
+    return keys.length ? tab.panes[keys[0]] : null;
+  };
+
+  const saved = tabs.map((tab, idx) => {
+    const p1 = firstPaneOf(tab);
+    const argv = resolvePaneArgv(p1);
+    return {
+      idx,
+      tab,
+      keys: tab?.panes ? Object.keys(tab.panes) : [],
+      name: tabNameId(tab?.custom_name),
+      folder: tabFolderId(p1?.cwd || ws.identity_cwd),
+      agent: agentProgramFromArgv(argv),
+      argv,
+    };
+  });
+
+  const live = liveTabs.map((tab, idx) => {
+    const p = panesList.find((x) => x.tab === tab.id) || null;
+    const term = p?.terminal
+      ? termList.find((t) => t.address === p.terminal) || null
+      : null;
+    const ag = p?.terminal
+      ? agentList.find((a) => a.address === p.terminal) || null
+      : null;
+    const agent = detectAgent(p, term, ag);
+    return {
+      idx,
+      tab,
+      name: tabNameId((tab.named && tab.name) || tab.custom_name),
+      folder: tabFolderId(p?.cwd),
+      agent: agentProgramFromDetected(agent),
+    };
+  });
+
+  const usedSaved = new Set();
+  const usedLive = new Set();
+
+  // Round 1: exact name identity both sides.
+  for (const s of saved) {
+    if (!s.name) continue;
+    const hit = live.find((lt) => !usedLive.has(lt.idx) && lt.name === s.name);
+    if (hit) {
+      usedSaved.add(s.idx);
+      usedLive.add(hit.idx);
+    }
+  }
+
+  // Reserve the live FIRST tab for the idle-replace dance when the saved
+  // first tab has a program to start and that live tab is provably
+  // pristine idle. Reserved tabs leave round 2 (they never absorb another
+  // saved tab); the close happens only after the replacement exists.
+  let replaceTarget = null;
+  const s0 = saved[0];
+  const l0 = live[0];
+  if (
+    s0 &&
+    !usedSaved.has(0) &&
+    Array.isArray(s0.argv) &&
+    s0.argv.length > 0 &&
+    l0 &&
+    !usedLive.has(l0.idx) &&
+    isPristineIdleTab(l0.tab, panesList, termList, agentList)
+  ) {
+    replaceTarget = l0;
+    usedLive.add(l0.idx);
+  }
+
+  // Round 2: class-aware equivalence. An agent tab matches a live tab at
+  // the same folder, or (both agents, OMP cwd drift) at any folder still
+  // under the saved workspace's identity_cwd - agents cd away from where
+  // the session was captured and that churn must not look like a missing
+  // tab. A plain shell tab matches a live shell tab at the exact folder.
+  const wsRoot = tabFolderId(ws.identity_cwd);
+  const underRoot = (folder) =>
+    wsRoot && folder && (folder === wsRoot || folder.startsWith(wsRoot + "/"));
+  // A live tab with no observable name, folder, or agent (e.g. its
+  // machine is currently unreachable) is opaque: assume it IS the saved
+  // tab rather than risk duplicating a running pane. Opaque tabs are only
+  // consumed last.
+  const isOpaque = (lt) => !lt.name && !lt.folder && !lt.agent;
+  for (const s of saved) {
+    if (usedSaved.has(s.idx)) continue;
+    const attempts = s.agent
+      ? [
+          (lt) => lt.agent === s.agent && lt.folder && s.folder && lt.folder === s.folder,
+          (lt) =>
+            lt.agent === s.agent &&
+            !(lt.folder && s.folder && lt.folder !== s.folder && !(underRoot(s.folder) && underRoot(lt.folder))),
+          isOpaque,
+        ]
+      : [(lt) => !lt.agent && lt.folder && s.folder && lt.folder === s.folder, isOpaque];
+    let hit = null;
+    for (const test of attempts) {
+      hit = live.find((lt) => !usedLive.has(lt.idx) && test(lt));
+      if (hit) break;
+    }
+    if (hit) {
+      usedSaved.add(s.idx);
+      usedLive.add(hit.idx);
+    }
+  }
+
+  let created = 0;
+  let closedIdle = false;
+  for (const s of saved) {
+    if (usedSaved.has(s.idx)) continue;
+    if (created >= tabs.length) break; // cap: never exceed the saved tab count
+    const primary = firstPaneOf(s.tab);
+    const tabFolder = primary?.cwd || ws.identity_cwd || undefined;
+    const tabTitle =
+      s.tab?.custom_name ||
+      (primary?.label && !isIdleShell(primary.label) && primary.label !== "terminal"
+        ? primary.label
+        : undefined);
+    try {
+      runCmd("tab.new", {
+        folder: tabFolder,
+        name: tabTitle || undefined,
+        argv: s.argv || undefined,
+        space: space.id,
+      });
+      created++;
+    } catch (err) {
+      console.warn("session-restore: tab.new during matched-space reconcile failed", err);
+      continue;
+    }
+    // The idle first tab may only go away once its replacement exists.
+    if (s.idx === 0 && replaceTarget) {
+      try {
+        runCmd("tab.close", { id: replaceTarget.tab.id, confirmed: true });
+        closedIdle = true;
+      } catch (err) {
+        console.warn("session-restore: tab.close of idle first tab failed", err);
+      }
+      replaceTarget = null;
+    }
+    for (let pIdx = 1; pIdx < s.keys.length; pIdx++) {
+      const extraPane = s.tab.panes[s.keys[pIdx]];
+      const extraFolder = extraPane?.cwd || tabFolder;
+      const extraArgv = resolvePaneArgv(extraPane);
+      try {
+        runCmd("terminal.open", {
+          folder: extraFolder,
+          argv: extraArgv,
+          place: "right",
+          name: extraPane?.label || undefined,
+        });
+      } catch {
+        try {
+          runCmd("pane.split", { direction: "right", argv: extraArgv });
+        } catch (err) {
+          console.warn("session-restore: pane.split during reconcile failed", err);
+        }
+      }
+    }
+  }
+
+  return { created, closedIdle };
 }
 
 /**
@@ -1468,13 +1778,21 @@ export async function applySessionRestore(session, options = {}) {
       const ws = candidateWorkspaces[wIdx];
       const wsKey = getWorkspaceKey(ws);
 
-      // Skip every workspace whose key is already live!
+      // A key match means the SPACE is live; it does not mean its tabs are.
+      // Reconcile the saved tabs into it (never closing or renaming live
+      // tabs except a provably pristine idle first tab being replaced).
       if (wsKey && liveSpaceKeys.has(wsKey)) {
         const existingSpace = currentSpaces.find(
           (s) => getWorkspaceKey(s, liveContext) === wsKey,
         );
         if (existingSpace) {
           restoredSpaceIds.push(existingSpace.id);
+          try {
+            const rec = reconcileTabsIntoSpace(ws, existingSpace, liveContext, runCmd);
+            tabsRestored += rec.created;
+          } catch (err) {
+            console.warn("session-restore: tab reconciliation in matched space failed", err);
+          }
         }
         if (wIdx === 0) {
           canReuseFirst = false;
@@ -1693,7 +2011,10 @@ export async function applySessionRestore(session, options = {}) {
 
     // Persist restore marker timestamp upon successful execution
     if (session.timestamp) {
-      await setRestoreMarker(session.timestamp, options);
+      await setRestoreMarker(session.timestamp, {
+        ...options,
+        appliedWorkspaces: candidateWorkspaces.length,
+      });
     }
 
     if (spacesRestored > 0) {

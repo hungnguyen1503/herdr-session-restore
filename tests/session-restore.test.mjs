@@ -1683,3 +1683,259 @@ test("plain duplicate spaces at the same folder+machine still dedupe to one", ()
   });
   assert.equal(dedupeWorkspaces([mk("s1"), mk("s2"), mk("s3")]).length, 1);
 });
+
+// --- Fix 1: tab reconciliation inside a matched space ---
+
+function chiefSession(tabSpecs) {
+  const home = "C:/Users/testuser/home";
+  return {
+    version: 3,
+    timestamp: 1732960000000,
+    active: 0,
+    workspaces: [
+      {
+        custom_name: "chief",
+        identity_cwd: home,
+        machine: null,
+        tabs: tabSpecs.map((spec, i) => ({
+          id: `st${i + 1}`,
+          custom_name: spec.name,
+          panes: {
+            "1": {
+              cwd: home,
+              label: spec.label || "omp",
+              argv: spec.argv,
+            },
+          },
+        })),
+      },
+    ],
+  };
+}
+
+const AGENT_TABS = [
+  { name: "SESS: Fix herdr session restore on Windows", argv: ["omp", "--restore", "C:/s/01a229f3.jsonl"] },
+  { name: "ZOOM: Make DPI zoom user-adjustable", argv: ["omp", "--restore", "C:/s/01a22a78.jsonl"] },
+  { name: "MODS: Create herdr mod creation skill", argv: ["omp", "--restore", "C:/s/01a22aa3.jsonl"] },
+];
+
+function chiefEnv(liveSpaces, livePanes, liveTerminals) {
+  const commands = [];
+  return {
+    commands,
+    env: {
+      force: true,
+      run: (cmd, args) => {
+        commands.push({ cmd, args });
+      },
+      spaces: () => liveSpaces,
+      panes: () => livePanes,
+      terminals: () => liveTerminals,
+      agents: () => [],
+      focused: () => null,
+    },
+  };
+}
+
+test("matched space with 3 saved tabs and 1 live idle tab gets tab.new x3 and closes only the idle tab", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-reconcile-idle-${Date.now()}`);
+  const markerFile = path.join(tmpBase, "session-restore-marker.json");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(async () => {
+    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
+    await clearRestoreMarker({ markerPath: markerFile });
+  });
+
+  const home = "C:/Users/testuser/home";
+  const liveSpaces = [
+    { id: "s1", custom_name: "chief", folder: home, machine: null, tabs: [{ id: "t1", index: 0, name: "1", named: false }] },
+  ];
+  const livePanes = [{ pane: "p1", tab: "t1", cwd: home, terminal: "term-1" }];
+  const liveTerminals = [
+    { address: "term-1", foreground: { name: "pwsh.exe" }, turn: 0, scroll: { total: 0 }, status: { state: "idle" } },
+  ];
+  const { commands, env } = chiefEnv(liveSpaces, livePanes, liveTerminals);
+  env.markerPath = markerFile;
+
+  const result = await applySessionRestore(chiefSession(AGENT_TABS), env);
+  assert.equal(result.success, true);
+  assert.equal(result.spacesRestored, 0, "matched space must not be recreated");
+  assert.equal(result.tabsRestored, 3);
+
+  const tabNews = commands.filter((c) => c.cmd === "tab.new");
+  assert.equal(tabNews.length, 3, "all three saved agent tabs must be created");
+  for (const tn of tabNews) assert.equal(tn.args.space, "s1");
+  assert.deepEqual(tabNews.map((c) => c.args.argv), AGENT_TABS.map((s) => s.argv));
+  assert.deepEqual(tabNews.map((c) => c.args.name), AGENT_TABS.map((s) => s.name));
+
+  const tabCloses = commands.filter((c) => c.cmd === "tab.close");
+  assert.equal(tabCloses.length, 1, "only the idle first tab may close");
+  assert.equal(tabCloses[0].args.id, "t1");
+  assert.equal(tabCloses[0].args.confirmed, true);
+
+  const firstNew = commands.findIndex((c) => c.cmd === "tab.new");
+  const closeIdx = commands.findIndex((c) => c.cmd === "tab.close");
+  assert.ok(closeIdx > firstNew, "idle tab closes only after the replacement exists");
+
+  assert.equal(commands.filter((c) => c.cmd === "space.new").length, 0);
+  assert.equal(commands.filter((c) => c.cmd === "tab.rename").length, 0);
+});
+
+test("matched space whose live tabs already run the saved agents gets zero tab.new and zero tab.close", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-reconcile-full-${Date.now()}`);
+  const markerFile = path.join(tmpBase, "session-restore-marker.json");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(async () => {
+    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
+    await clearRestoreMarker({ markerPath: markerFile });
+  });
+
+  const home = "C:/Users/testuser/home";
+  const liveSpaces = [
+    {
+      id: "s1",
+      custom_name: "chief",
+      folder: home,
+      machine: null,
+      tabs: AGENT_TABS.map((spec, i) => ({ id: `t${i + 1}`, index: i, name: spec.name, named: true })),
+    },
+  ];
+  const livePanes = AGENT_TABS.map((spec, i) => ({ pane: `p${i + 1}`, tab: `t${i + 1}`, cwd: home, terminal: `term-${i + 1}` }));
+  const liveTerminals = AGENT_TABS.map((spec, i) => ({ address: `term-${i + 1}`, foreground: { name: "omp.exe" }, turn: 3 }));
+  const { commands, env } = chiefEnv(liveSpaces, livePanes, liveTerminals);
+  env.markerPath = markerFile;
+
+  const result = await applySessionRestore(chiefSession(AGENT_TABS), env);
+  assert.equal(result.success, true);
+  assert.equal(result.spacesRestored, 0);
+  assert.equal(result.tabsRestored, 0);
+  assert.equal(commands.filter((c) => c.cmd === "tab.new").length, 0);
+  assert.equal(commands.filter((c) => c.cmd === "tab.close").length, 0);
+});
+
+test("matched space with 2 live tabs equal to saved tabs 1-2 creates only saved tab 3", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-reconcile-partial-${Date.now()}`);
+  const markerFile = path.join(tmpBase, "session-restore-marker.json");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(async () => {
+    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
+    await clearRestoreMarker({ markerPath: markerFile });
+  });
+
+  const home = "C:/Users/testuser/home";
+  const liveSpaces = [
+    {
+      id: "s1",
+      custom_name: "chief",
+      folder: home,
+      machine: null,
+      tabs: [
+        { id: "t1", index: 0, name: AGENT_TABS[0].name, named: true },
+        { id: "t2", index: 1, name: AGENT_TABS[1].name, named: true },
+      ],
+    },
+  ];
+  const livePanes = [
+    { pane: "p1", tab: "t1", cwd: home, terminal: "term-1" },
+    { pane: "p2", tab: "t2", cwd: home, terminal: "term-2" },
+  ];
+  const liveTerminals = [
+    { address: "term-1", foreground: { name: "omp.exe" }, turn: 2 },
+    { address: "term-2", foreground: { name: "omp.exe" }, turn: 1 },
+  ];
+  const { commands, env } = chiefEnv(liveSpaces, livePanes, liveTerminals);
+  env.markerPath = markerFile;
+
+  const result = await applySessionRestore(chiefSession(AGENT_TABS), env);
+  assert.equal(result.tabsRestored, 1);
+  const tabNews = commands.filter((c) => c.cmd === "tab.new");
+  assert.equal(tabNews.length, 1);
+  assert.equal(tabNews[0].args.name, AGENT_TABS[2].name);
+  assert.deepEqual(tabNews[0].args.argv, AGENT_TABS[2].argv);
+  assert.equal(commands.filter((c) => c.cmd === "tab.close").length, 0);
+});
+
+test("OMP title churn does not duplicate an agent tab: folder/agent identity falls back", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-reconcile-churn-${Date.now()}`);
+  const markerFile = path.join(tmpBase, "session-restore-marker.json");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(async () => {
+    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
+    await clearRestoreMarker({ markerPath: markerFile });
+  });
+
+  const home = "C:/Users/testuser/home";
+  // Live tab: unnamed by the user, host shows the churned OMP title
+  // (named=false); its terminal runs omp. Saved tab: no custom_name
+  // (capture stopped persisting titles), primary pane cwd identical.
+  const liveSpaces = [
+    { id: "s1", custom_name: "chief", folder: home, machine: null, tabs: [{ id: "t1", index: 0, name: "SESS: brand new churned title", named: false }] },
+  ];
+  const livePanes = [{ pane: "p1", tab: "t1", cwd: home, terminal: "term-1" }];
+  const liveTerminals = [{ address: "term-1", foreground: { name: "omp.exe" }, turn: 9 }];
+  const { commands, env } = chiefEnv(liveSpaces, livePanes, liveTerminals);
+  env.markerPath = markerFile;
+
+  const session = chiefSession([
+    { name: null, label: "ZOOM: stale captured title", argv: ["omp", "--restore", "C:/s/keep.jsonl"] },
+  ]);
+  const result = await applySessionRestore(session, env);
+  assert.equal(result.tabsRestored, 0);
+  assert.equal(commands.filter((c) => c.cmd === "tab.new").length, 0, "churned title must not look like a missing tab");
+  assert.equal(commands.filter((c) => c.cmd === "tab.close").length, 0, "running agent tab is never closed");
+});
+
+// --- Fix 2: marker-skip must not leave an empty app ---
+
+test("marker-skip is not honoured when the live host lost the applied spaces", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-gate-empty-${Date.now()}`);
+  const markerFile = path.join(tmpBase, "session-restore-marker.json");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(async () => {
+    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
+    await clearRestoreMarker({ markerPath: markerFile });
+  });
+
+  const ts = 1732961000000;
+  const session = {
+    version: 3,
+    timestamp: ts,
+    workspaces: [
+      { custom_name: "one", identity_cwd: "C:/Users/testuser/one", machine: null, tabs: [{ id: "t1", panes: { "1": { cwd: "C:/Users/testuser/one" } } }] },
+      { custom_name: "two", identity_cwd: "C:/Users/testuser/two", machine: null, tabs: [{ id: "t2", panes: { "1": { cwd: "C:/Users/testuser/two" } } }] },
+    ],
+  };
+
+  await setRestoreMarker(ts, { markerPath: markerFile, appliedWorkspaces: 2 });
+
+  // Empty host after a power cycle: restore must proceed despite the marker.
+  assert.equal(await isRestoreNeeded(session, { markerPath: markerFile, spaces: () => [] }), true);
+  // One pristine space left but two applied: still proceed.
+  assert.equal(await isRestoreNeeded(session, { markerPath: markerFile, spaces: () => [{ id: "pristine" }] }), true);
+  // Host still carries both applied spaces: marker honoured.
+  assert.equal(
+    await isRestoreNeeded(session, { markerPath: markerFile, spaces: () => [{ id: "a" }, { id: "b" }] }),
+    false,
+  );
+
+  // End to end: applySessionRestore with the marker present but empty host.
+  const commands = [];
+  const result = await applySessionRestore(session, {
+    markerPath: markerFile,
+    run: (cmd, args) => commands.push({ cmd, args }),
+    spaces: () => [],
+    panes: () => [],
+    terminals: () => [],
+    agents: () => [],
+    focused: () => null,
+  });
+  assert.notEqual(result.skipped, true, "gate must not skip an empty host");
+  assert.equal(result.spacesRestored, 2);
+  assert.equal(commands.filter((c) => c.cmd === "space.new").length, 2);
+
+  // Legacy markers (no recorded count) keep the plain marker behaviour even
+  // against an empty host - they cannot be trusted with a re-restore storm.
+  await clearRestoreMarker({ markerPath: markerFile });
+  await setRestoreMarker(ts, { markerPath: markerFile });
+  assert.equal(await isRestoreNeeded(session, { markerPath: markerFile, spaces: () => [] }), false);
+});
