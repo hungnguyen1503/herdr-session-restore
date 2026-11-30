@@ -17,7 +17,14 @@ import {
 } from "herdr";
 
 import { captureSession } from "./model.js";
-import { loadSession, saveSession, getSessionPath } from "./storage.js";
+import {
+  loadSession,
+  saveSession,
+  getSessionPath,
+  isRestoreNeeded,
+  setRestoreMarker,
+  getRestoreMarker,
+} from "./storage.js";
 import { restoreSession } from "./restore.js";
 
 // Working state is saved periodically every 30 seconds
@@ -67,11 +74,19 @@ export class SessionRestore extends View {
 
             if (!this.restoredOnStartup) {
               this.restoredOnStartup = true;
-              this.status = "Restoring previous session...";
-              cx.notify();
-              await restoreSession(previous);
-              this.status = "Previous session restored";
-              cx.notify();
+              if (!isRestoreNeeded(previous)) {
+                this.status = "Session already restored";
+                cx.notify();
+              } else {
+                this.status = "Restoring previous session...";
+                cx.notify();
+                await restoreSession(previous);
+                if (previous.timestamp) {
+                  setRestoreMarker(previous.timestamp);
+                }
+                this.status = "Previous session restored";
+                cx.notify();
+              }
             }
           }
         } catch (err) {
@@ -168,7 +183,10 @@ export class SessionRestore extends View {
       cx.notify();
       const session = await loadSession();
       if (session) {
-        await restoreSession(session);
+        await restoreSession(session, { force: true });
+        if (session.timestamp) {
+          setRestoreMarker(session.timestamp, { force: true });
+        }
         this.status = "Restored from session.json";
       } else {
         notify({
@@ -283,7 +301,10 @@ export class SessionRestore extends View {
               .on_click(async () => {
                 const session = await loadSession();
                 if (session) {
-                  await restoreSession(session);
+                  await restoreSession(session, { force: true });
+                  if (session.timestamp) {
+                    setRestoreMarker(session.timestamp, { force: true });
+                  }
                   cx.notify();
                 }
               })

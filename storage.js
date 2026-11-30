@@ -1,7 +1,27 @@
 // Storage layer for session persistence and snapshots.
 
-import { appHome, home, readTextFile, writeTextFile, exec, window } from "herdr";
-import { isValidSession, isIdleShell } from "./model.js";
+import fs from "node:fs";
+import path from "node:path";
+import { appHome, home, readTextFile, writeTextFile, exec, window, shared, setShared, checking } from "herdr";
+import { isValidSession, isIdleShell, dedupeWorkspaces } from "./model.js";
+
+export {
+  cleanTitle,
+  getOmpSessionSlug,
+  parseOmpSessionHeader,
+  scoreOmpSessionMatch,
+  discoverOmpSession,
+  clearSessionDiscoveryCache,
+  getWorkspaceKey,
+  dedupeWorkspaces,
+  RESTORE_MARKER_SHARED_KEY,
+  RESTORE_MARKER_FILENAME,
+  getRestoreMarkerPath,
+  getRestoreMarker,
+  setRestoreMarker,
+  clearRestoreMarker,
+  isRestoreNeeded,
+} from "./model.js";
 
 const LOCAL_STORAGE_KEY = "herdr_session_backup";
 
@@ -50,6 +70,8 @@ export function getLegacySnapshotsDir() {
     return null;
   }
 }
+
+
 
 /**
  * Lists session snapshot files in a directory ordered newest first.
@@ -211,7 +233,9 @@ export function reconcileSessionWithSnapshot(session, snapshot) {
           if (Array.isArray(snapP.argv) && snapP.argv.length > 0) {
             p.argv = snapP.argv;
           } else if (p.agent_session?.agent === "omp" && p.agent_session?.value) {
-            p.argv = ["omp", "--resume", p.agent_session.value];
+            p.argv = ["omp", "--restore", p.agent_session.value];
+          } else if (p.agent_session?.agent === "antigravity" || p.agent === "antigravity") {
+            p.argv = ["agy"];
           } else if (p.agent === "omp") {
             p.argv = ["omp"];
           }
@@ -256,6 +280,9 @@ export async function loadLatestSnapshot() {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (isValidSession(parsed)) {
+          if (Array.isArray(parsed.workspaces)) {
+            parsed.workspaces = dedupeWorkspaces(parsed.workspaces);
+          }
           return parsed;
         }
       }
@@ -324,14 +351,20 @@ export async function loadSession() {
   // Scan snapshots for reconciliation or fallback
   const latestSnapshot = await loadLatestSnapshot();
 
+  let sessionResult = null;
   if (baseSession && latestSnapshot) {
-    return reconcileSessionWithSnapshot(baseSession, latestSnapshot);
+    sessionResult = reconcileSessionWithSnapshot(baseSession, latestSnapshot);
+  } else if (baseSession) {
+    sessionResult = baseSession;
+  } else if (latestSnapshot) {
+    sessionResult = latestSnapshot;
   }
 
-  if (baseSession) return baseSession;
-  if (latestSnapshot) return latestSnapshot;
+  if (sessionResult && Array.isArray(sessionResult.workspaces)) {
+    sessionResult.workspaces = dedupeWorkspaces(sessionResult.workspaces);
+  }
 
-  return null;
+  return sessionResult;
 }
 
 /**
@@ -343,6 +376,9 @@ export async function loadSession() {
  */
 export async function saveSession(sessionData, writeSnapshot = false) {
   if (!sessionData) return false;
+  if (Array.isArray(sessionData.workspaces)) {
+    sessionData.workspaces = dedupeWorkspaces(sessionData.workspaces);
+  }
   const text = JSON.stringify(sessionData, null, 2);
   const primaryPath = getSessionPath();
   const legacyPath = getLegacyRoamingPath();

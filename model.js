@@ -1,4 +1,7 @@
 // Session state data model adhering to schema version 3 reference.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 /**
  * Shell executables considered bare/idle shells.
@@ -46,7 +49,7 @@ export function isIdleShell(name) {
 }
 
 /**
- * Detect agent type (e.g. "omp") from pane, terminal, and agent records.
+ * Detect agent type (e.g. "omp", "antigravity") from pane, terminal, and agent records.
  *
  * @param {any} pane
  * @param {any} terminal
@@ -54,30 +57,344 @@ export function isIdleShell(name) {
  * @returns {string|null}
  */
 export function detectAgent(pane, terminal, agentEntry) {
-  if (pane?.agent) return pane.agent;
-  if (pane?.agent_session?.agent) return pane.agent_session.agent;
-  if (terminal?.agent_session?.agent) return terminal.agent_session.agent;
-  if (agentEntry?.agent_session?.agent) return agentEntry.agent_session.agent;
+  if (pane?.agent) {
+    if (pane.agent === "agy" || pane.agent === "antigravity") return "antigravity";
+    return pane.agent;
+  }
+  if (pane?.agent_session?.agent) {
+    if (pane.agent_session.agent === "agy" || pane.agent_session.agent === "antigravity") return "antigravity";
+    return pane.agent_session.agent;
+  }
+  if (terminal?.agent_session?.agent) {
+    if (terminal.agent_session.agent === "agy" || terminal.agent_session.agent === "antigravity") return "antigravity";
+    return terminal.agent_session.agent;
+  }
+  if (agentEntry?.agent_session?.agent) {
+    if (agentEntry.agent_session.agent === "agy" || agentEntry.agent_session.agent === "antigravity") return "antigravity";
+    return agentEntry.agent_session.agent;
+  }
 
-  if (terminal?.agent && terminal.agent !== "bash") return terminal.agent;
+  if (terminal?.agent && terminal.agent !== "bash") {
+    if (terminal.agent === "agy" || terminal.agent === "antigravity") return "antigravity";
+    return terminal.agent;
+  }
 
   const appCandidate =
     terminal?.status?.app ||
     terminal?.report?.app ||
     pane?.app ||
     agentEntry?.status?.app;
-  if (appCandidate && appCandidate !== "shell") return appCandidate;
+  if (appCandidate && appCandidate !== "shell") {
+    if (appCandidate === "agy" || appCandidate === "antigravity") return "antigravity";
+    return appCandidate;
+  }
 
   const fgName = terminal?.foreground?.name || "";
   if (/omp(\.exe)?$/i.test(fgName)) return "omp";
+  if (/(antigravity|agy)(\.exe)?$/i.test(fgName)) return "antigravity";
 
   const progName =
     pane?.program?.name ||
     terminal?.program?.name ||
     agentEntry?.program?.key;
   if (progName && /omp/i.test(progName)) return "omp";
+  if (progName && /(antigravity|agy)/i.test(progName)) return "antigravity";
 
   return null;
+}
+
+/**
+ * Strips shell prompts, tab indices, icon glyphs (e.g. Nerd Font), and surrounding whitespace.
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+export function cleanTitle(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  let s = raw.trim();
+  // Strip shell prompt prefix e.g. "π > " or "> "
+  s = s.replace(/^(\s*π\s*>\s*)+/gi, "");
+  s = s.replace(/^(\s*>\s*)+/g, "");
+  // Strip tab prefix e.g. "1 · " or "1 - "
+  s = s.replace(/^\s*\d+\s*[·\-–—:]\s*/g, "");
+  // Strip Nerd Font / PUA glyphs and surrogate pairs
+  s = s.replace(/[\uE000-\uF8FF]/g, "");
+  s = s.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, "");
+  return s.trim();
+}
+
+/**
+ * Computes the directory slug for OMP sessions given a working directory.
+ *
+ * @param {string} cwd
+ * @param {string} [userHome]
+ * @returns {string|null}
+ */
+export function getOmpSessionSlug(cwd, userHome) {
+  if (!cwd || typeof cwd !== "string") return null;
+  const normCwd = normalizePath(cwd).replace(/\/+$/, "");
+  const normHome = userHome ? normalizePath(userHome).replace(/\/+$/, "") : "";
+
+  let rel = "";
+  if (normHome && (normCwd === normHome || normCwd.toLowerCase() === normHome.toLowerCase())) {
+    rel = "";
+  } else if (normHome && normCwd.toLowerCase().startsWith(normHome.toLowerCase() + "/")) {
+    rel = normCwd.slice(normHome.length);
+  } else {
+    // Strip drive letter if present, e.g. "C:"
+    rel = normCwd.replace(/^[a-zA-Z]:/, "");
+  }
+
+  const slug = rel.replace(/[\/\\]+/g, "-");
+  return slug.startsWith("-") ? slug : `-${slug}`;
+}
+
+/**
+ * Parses the first chunk of an OMP session .jsonl file, extracting line 1 (title) and line 2 (session).
+ *
+ * @param {string|Buffer} chunk
+ * @returns {{ titleRecord: object|null, sessionRecord: object|null }}
+ */
+export function parseOmpSessionHeader(chunk) {
+  if (!chunk) return { titleRecord: null, sessionRecord: null };
+  const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+  const lines = text.split(/\r?\n/);
+
+  let titleRecord = null;
+  let sessionRecord = null;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const record = JSON.parse(trimmed);
+      if (record.type === "title" && !titleRecord) {
+        titleRecord = record;
+      } else if (record.type === "session" && !sessionRecord) {
+        sessionRecord = record;
+      }
+      if (titleRecord && sessionRecord) break;
+    } catch {
+      // Ignore partial or invalid JSON
+    }
+  }
+
+  return { titleRecord, sessionRecord };
+}
+
+/**
+ * Scores an OMP session header against a target pane/terminal { cwd, title, custom_name, label, name }.
+ * Returns score > 0 if cwd matches, plus extra points for title matches, and timestamp for tie-breaking.
+ *
+ * @param {{ titleRecord: object|null, sessionRecord: object|null }} sessionHeader
+ * @param {object} target
+ * @returns {{ score: number, timestamp: number, titleMatched: boolean }}
+ */
+export function scoreOmpSessionMatch(sessionHeader, target) {
+  if (!sessionHeader?.sessionRecord?.cwd || !target?.cwd) {
+    return { score: -1, timestamp: 0, titleMatched: false };
+  }
+
+  const sessionCwd = normalizePath(sessionHeader.sessionRecord.cwd).replace(/\/+$/, "").toLowerCase();
+  const targetCwd = normalizePath(target.cwd).replace(/\/+$/, "").toLowerCase();
+
+  if (sessionCwd !== targetCwd) {
+    return { score: -1, timestamp: 0, titleMatched: false };
+  }
+
+  let score = 100; // Base score for exact normalized cwd match
+
+  const candidateRawTitle = sessionHeader.titleRecord?.title || "";
+  const candidateClean = cleanTitle(candidateRawTitle).toLowerCase();
+
+  const targetTitles = [
+    target.title,
+    target.custom_name,
+    target.label,
+    target.name,
+  ].filter(t => t && typeof t === "string" && !isIdleShell(t) && t !== "terminal");
+
+  let titleMatched = false;
+  let bestTitleMatchScore = 0;
+
+  for (const rawTarget of targetTitles) {
+    const targetClean = cleanTitle(rawTarget).toLowerCase();
+    if (!targetClean || !candidateClean) continue;
+
+    if (targetClean === candidateClean) {
+      bestTitleMatchScore = Math.max(bestTitleMatchScore, 50);
+      titleMatched = true;
+    } else if (
+      targetClean.length >= 4 &&
+      candidateClean.length >= 4 &&
+      (targetClean.includes(candidateClean) || candidateClean.includes(targetClean))
+    ) {
+      bestTitleMatchScore = Math.max(bestTitleMatchScore, 25);
+      titleMatched = true;
+    }
+  }
+
+  score += bestTitleMatchScore;
+
+  let timestamp = 0;
+  if (sessionHeader.titleRecord?.updatedAt) {
+    const t = Date.parse(sessionHeader.titleRecord.updatedAt);
+    if (!isNaN(t)) timestamp = t;
+  }
+  if (!timestamp && sessionHeader.sessionRecord?.timestamp) {
+    const t = Date.parse(sessionHeader.sessionRecord.timestamp);
+    if (!isNaN(t)) timestamp = t;
+  }
+
+  return { score, timestamp, titleMatched };
+}
+
+const DISCOVERY_CACHE = new Map();
+const DEFAULT_TTL_MS = 60000;
+
+export function clearSessionDiscoveryCache() {
+  DISCOVERY_CACHE.clear();
+}
+
+/**
+ * Discovers the active OMP session file on disk matching cwd and title.
+ *
+ * @param {{ cwd: string, title?: string, custom_name?: string, label?: string, name?: string }} target
+ * @param {object} [options]
+ * @returns {string|null}
+ */
+export function discoverOmpSession(target, options = {}) {
+  if (!target || !target.cwd) return null;
+
+  const targetCwd = target.cwd;
+  const targetTitle = target.title || target.custom_name || target.label || target.name || "";
+  const cacheKey = `${normalizePath(targetCwd).toLowerCase()}::${cleanTitle(targetTitle).toLowerCase()}`;
+
+  const now = Date.now();
+  if (!options.bypassCache && DISCOVERY_CACHE.has(cacheKey)) {
+    const entry = DISCOVERY_CACHE.get(cacheKey);
+    if (now - entry.timestamp < (options.ttlMs ?? DEFAULT_TTL_MS)) {
+      return entry.path;
+    }
+  }
+
+  let userHome = options.homeDir;
+  if (!userHome) {
+    try {
+      userHome = os.homedir();
+    } catch {}
+  }
+  if (!userHome && typeof process !== "undefined") {
+    userHome = process.env.USERPROFILE || process.env.HOME;
+  }
+
+  const baseSessionsDir = options.sessionsDir || `${normalizePath(userHome)}/.omp/agent/sessions`;
+  if (!fs.existsSync(baseSessionsDir)) {
+    DISCOVERY_CACHE.set(cacheKey, { path: null, timestamp: now });
+    return null;
+  }
+
+  const maxFiles = options.maxFiles ?? options.readLimit ?? 20;
+  const maxAgeMs = options.maxAgeMs ?? (14 * 24 * 60 * 60 * 1000);
+  const cutoffTime = now - maxAgeMs;
+  const chunkSize = options.chunkSize ?? 4096;
+
+  const candidateDirs = [];
+  const slug = getOmpSessionSlug(targetCwd, userHome);
+  if (slug) {
+    const slugDir = path.join(baseSessionsDir, slug);
+    if (fs.existsSync(slugDir)) {
+      candidateDirs.push(slugDir);
+    }
+  }
+
+  let bestMatch = null;
+  let readCount = 0;
+
+  const scanDir = (dirPath) => {
+    try {
+      const entries = fs.readdirSync(dirPath);
+      const jsonlFiles = entries.filter(f => f.endsWith(".jsonl"));
+      jsonlFiles.sort((a, b) => b.localeCompare(a));
+
+      let inspected = 0;
+      for (const file of jsonlFiles) {
+        if (inspected >= maxFiles) break;
+
+        const fullPath = path.join(dirPath, file);
+        try {
+          const stat = fs.statSync(fullPath);
+          if (stat.mtimeMs < cutoffTime) {
+            continue;
+          }
+
+          inspected++;
+          readCount++;
+          if (typeof options.onInspectFile === "function") {
+            options.onInspectFile(fullPath, inspected);
+          }
+
+          const fd = fs.openSync(fullPath, "r");
+          const buffer = Buffer.alloc(chunkSize);
+          const bytesRead = fs.readSync(fd, buffer, 0, chunkSize, 0);
+          fs.closeSync(fd);
+
+          const header = parseOmpSessionHeader(buffer.subarray(0, bytesRead));
+          const match = scoreOmpSessionMatch(header, target);
+
+          if (match.score > 0) {
+            const timestamp = match.timestamp || stat.mtimeMs;
+            const candidate = {
+              path: normalizePath(fullPath),
+              score: match.score,
+              timestamp,
+            };
+
+            if (!bestMatch) {
+              bestMatch = candidate;
+            } else if (candidate.score > bestMatch.score) {
+              bestMatch = candidate;
+            } else if (candidate.score === bestMatch.score && candidate.timestamp > bestMatch.timestamp) {
+              bestMatch = candidate;
+            }
+          }
+        } catch {
+          // File read error
+        }
+      }
+    } catch {
+      // Readdir error
+    }
+  };
+
+  for (const dir of candidateDirs) {
+    scanDir(dir);
+  }
+
+  if (!bestMatch) {
+    try {
+      const topEntries = fs.readdirSync(baseSessionsDir, { withFileTypes: true });
+      for (const ent of topEntries) {
+        if (ent.isDirectory()) {
+          const subDir = path.join(baseSessionsDir, ent.name);
+          if (!candidateDirs.includes(subDir)) {
+            scanDir(subDir);
+            if (bestMatch && bestMatch.score >= 150) {
+              break;
+            }
+          }
+        }
+      }
+    } catch {}
+  }
+
+  if (options.report) {
+    options.report.readCount = readCount;
+  }
+
+  const resultPath = bestMatch ? bestMatch.path : null;
+  DISCOVERY_CACHE.set(cacheKey, { path: resultPath, timestamp: now });
+  return resultPath;
 }
 
 /**
@@ -87,9 +404,10 @@ export function detectAgent(pane, terminal, agentEntry) {
  * @param {any} terminal
  * @param {any} agentEntry
  * @param {string|null} agentKind
+ * @param {object} [options]
  * @returns {object|null}
  */
-export function resolveAgentSession(pane, terminal, agentEntry, agentKind) {
+export function resolveAgentSession(pane, terminal, agentEntry, agentKind, options = {}) {
   if (pane?.agent_session && typeof pane.agent_session === "object") {
     return pane.agent_session;
   }
@@ -110,7 +428,7 @@ export function resolveAgentSession(pane, terminal, agentEntry, agentKind) {
     ];
     for (const argv of argvSources) {
       if (Array.isArray(argv)) {
-        const resumeIdx = argv.indexOf("--resume");
+        const resumeIdx = argv.findIndex(a => a === "--restore" || a === "--resume");
         if (resumeIdx !== -1 && argv[resumeIdx + 1]) {
           return {
             source: "herdr:omp",
@@ -131,9 +449,34 @@ export function resolveAgentSession(pane, terminal, agentEntry, agentKind) {
       }
     }
 
+    // On-disk session discovery
+    let discoveredPath = null;
+    const cwd = pane?.cwd || terminal?.cwd || options?.cwd;
+    const title = pane?.title || terminal?.title;
+    const custom_name = pane?.custom_name || terminal?.custom_name;
+    const label = pane?.label;
+    const name = pane?.name || terminal?.name;
+
+    if (cwd && options?.discover !== false) {
+      try {
+        discoveredPath = discoverOmpSession({ cwd, title, custom_name, label, name }, options);
+      } catch {
+        // Fallback gracefully
+      }
+    }
+
     return {
       source: "herdr:omp",
       agent: "omp",
+      kind: "path",
+      value: discoveredPath || null,
+    };
+  }
+
+  if (agentKind === "antigravity" || agentKind === "agy") {
+    return {
+      source: "herdr:antigravity",
+      agent: "antigravity",
       kind: "path",
       value: null,
     };
@@ -153,14 +496,18 @@ export function resolveAgentSession(pane, terminal, agentEntry, agentKind) {
  */
 export function resolveEffectiveArgv(pane, terminal, agentKind, agentSession) {
   if (agentSession?.agent === "omp" && agentSession.kind === "path" && agentSession.value) {
-    return ["omp", "--resume", agentSession.value];
+    return ["omp", "--restore", agentSession.value];
   }
 
   if (agentKind === "omp") {
-    if (Array.isArray(pane?.argv) && pane.argv.includes("--resume")) {
+    if (Array.isArray(pane?.argv) && (pane.argv.includes("--restore") || pane.argv.includes("--resume"))) {
       return pane.argv;
     }
     return ["omp"];
+  }
+
+  if (agentKind === "antigravity" || agentKind === "agy") {
+    return ["agy"];
   }
 
   const fgArgv = terminal?.foreground?.argv;
@@ -216,6 +563,149 @@ export function resolveEffectiveLabel(pane, terminal, agentEntry) {
 }
 
 /**
+ * Resolves a stable name key for a live SpaceInfo or saved Workspace object.
+ *
+ * @param {any} item
+ * @returns {string}
+ */
+export function resolveWorkspaceNameKey(item) {
+  if (!item || typeof item !== "object") return "";
+
+  // 1. Explicit custom_name on workspace or space
+  if (item.custom_name && typeof item.custom_name === "string") {
+    return cleanTitle(item.custom_name).toLowerCase();
+  }
+  // 2. Named space in live spaces()
+  if (item.named && item.name && typeof item.name === "string") {
+    return cleanTitle(item.name).toLowerCase();
+  }
+  // 3. First tab custom_name or tab name
+  const firstTab = Array.isArray(item.tabs) ? item.tabs[0] : null;
+  if (firstTab?.custom_name && typeof firstTab.custom_name === "string") {
+    return cleanTitle(firstTab.custom_name).toLowerCase();
+  }
+  if (
+    firstTab?.name &&
+    typeof firstTab.name === "string" &&
+    !isIdleShell(firstTab.name) &&
+    firstTab.name !== "terminal"
+  ) {
+    return cleanTitle(firstTab.name).toLowerCase();
+  }
+  // 4. Primary pane label (if not idle shell)
+  if (firstTab?.panes && typeof firstTab.panes === "object") {
+    const pane1 = Array.isArray(firstTab.panes)
+      ? firstTab.panes[0]
+      : (firstTab.panes["1"] || Object.values(firstTab.panes)[0]);
+    if (
+      pane1?.label &&
+      typeof pane1.label === "string" &&
+      !isIdleShell(pane1.label) &&
+      pane1.label !== "terminal"
+    ) {
+      return cleanTitle(pane1.label).toLowerCase();
+    }
+  }
+  // 5. Fallback to item.name if present
+  if (item.name && typeof item.name === "string") {
+    return cleanTitle(item.name).toLowerCase();
+  }
+  // 6. Fallback to folder basename
+  const folder = item.identity_cwd || item.folder || "";
+  if (folder) {
+    const norm = normalizePath(folder).replace(/\/+$/, "");
+    const base = path.basename(norm);
+    if (base) {
+      return cleanTitle(base).toLowerCase();
+    }
+  }
+
+  return "";
+}
+
+/**
+ * Builds a stable idempotency key for a saved workspace or live space.
+ * Key format: `${name}::${identityCwd}::${firstPaneCwd}::${agentKind}`
+ *
+ * @param {any} item - Saved workspace or live SpaceInfo
+ * @param {object} [context] - Context with live panes, terminals, agentsList
+ * @returns {string}
+ */
+export function getWorkspaceKey(item, context = {}) {
+  if (!item || typeof item !== "object") return "";
+
+  const name = resolveWorkspaceNameKey(item);
+  const rawIdentityCwd = item.identity_cwd || item.folder || "";
+  let identityCwd = normalizePath(rawIdentityCwd).toLowerCase().replace(/\/+$/, "");
+
+  let paneCwd = identityCwd;
+  let agentKind = "";
+
+  const firstTab = Array.isArray(item.tabs) ? item.tabs[0] : null;
+
+  // Case A: item is a saved workspace (panes is an object or array on tab)
+  if (firstTab?.panes && typeof firstTab.panes === "object") {
+    const pane1 = Array.isArray(firstTab.panes)
+      ? firstTab.panes[0]
+      : (firstTab.panes["1"] || Object.values(firstTab.panes)[0]);
+    if (pane1?.cwd) {
+      paneCwd = normalizePath(pane1.cwd).toLowerCase().replace(/\/+$/, "");
+    }
+    agentKind = pane1?.agent || pane1?.app || pane1?.program?.name || "";
+  } else if (firstTab && (context.panes || context.terminals || context.agents)) {
+    // Case B: item is a live space, panes/terminals/agents provided in context
+    const panesList = Array.isArray(context.panes) ? context.panes : [];
+    const termList = Array.isArray(context.terminals) ? context.terminals : [];
+    const agentList = Array.isArray(context.agents) ? context.agents : [];
+
+    const p = panesList.find((pane) => pane.tab === firstTab.id);
+    const term = p?.terminal ? termList.find((t) => t.address === p.terminal) : null;
+    const ag = p?.terminal ? agentList.find((a) => a.address === p.terminal) : null;
+
+    if (p?.cwd || term?.cwd) {
+      paneCwd = normalizePath(p?.cwd || term?.cwd).toLowerCase().replace(/\/+$/, "");
+    }
+    agentKind = detectAgent(p, term, ag) || p?.agent || p?.app || term?.agent || "";
+  }
+
+  const cleanAgent = String(agentKind || "").toLowerCase().trim();
+  const safeAgent = cleanAgent === "null" || cleanAgent === "undefined" ? "" : cleanAgent;
+
+  if (!identityCwd && paneCwd) {
+    identityCwd = paneCwd;
+  }
+  if (!paneCwd && identityCwd) {
+    paneCwd = identityCwd;
+  }
+
+  return [name, identityCwd, paneCwd, safeAgent].join("::");
+}
+
+/**
+ * Deduplicates a list of workspaces by stable key, preserving first occurrence.
+ *
+ * @param {any[]} workspaces
+ * @param {object} [context]
+ * @returns {any[]}
+ */
+export function dedupeWorkspaces(workspaces, context = {}) {
+  if (!Array.isArray(workspaces)) return [];
+  const seenKeys = new Set();
+  const deduped = [];
+
+  for (const ws of workspaces) {
+    if (!ws) continue;
+    const key = getWorkspaceKey(ws, context);
+    if (!key || !seenKeys.has(key)) {
+      if (key) seenKeys.add(key);
+      deduped.push(ws);
+    }
+  }
+
+  return deduped;
+}
+
+/**
  * Capture the working state of the app into a Schema Version 3 session object.
  *
  * @param {import("herdr").SpaceInfo[]} spaces
@@ -231,6 +721,7 @@ export function captureSession(
   terminals = [],
   focused = null,
   agentsList = [],
+  options = {},
 ) {
   const terminalMap = new Map();
   for (const t of terminals) {
@@ -287,7 +778,7 @@ export function captureSession(
           const agentEntry = p.terminal ? agentMap.get(p.terminal) : null;
 
           const agentKind = detectAgent(p, term, agentEntry);
-          const agentSession = resolveAgentSession(p, term, agentEntry, agentKind);
+          const agentSession = resolveAgentSession(p, term, agentEntry, agentKind, options);
           const argv = resolveEffectiveArgv(p, term, agentKind, agentSession);
           const cwd = p.cwd || term?.cwd || space.folder || "";
           const label = resolveEffectiveLabel(p, term, agentEntry);
@@ -335,8 +826,8 @@ export function captureSession(
 
     return {
       id: spaceId,
-      custom_name: space.named ? space.name : null,
-      identity_cwd: space.folder || "",
+      custom_name: space.custom_name || (space.named ? space.name : null),
+      identity_cwd: space.identity_cwd || space.folder || "",
       machine: space.machine || null,
       branch: space.branch || null,
       public_pane_numbers: publicPaneNumbers,
@@ -348,11 +839,23 @@ export function captureSession(
     };
   });
 
+  const dedupedWorkspaces = dedupeWorkspaces(workspaces);
+  let activeIndex = 0;
+  if (activeSpaceIndex >= 0 && spaces[activeSpaceIndex]) {
+    const activeKey = getWorkspaceKey(spaces[activeSpaceIndex], {
+      panes,
+      terminals,
+      agents: agentsList,
+    });
+    const foundIdx = dedupedWorkspaces.findIndex((ws) => getWorkspaceKey(ws) === activeKey);
+    activeIndex = foundIdx >= 0 ? foundIdx : 0;
+  }
+
   return {
     version: 3,
-    workspaces,
-    active: activeSpaceIndex,
-    selected: activeSpaceIndex,
+    workspaces: dedupedWorkspaces,
+    active: activeIndex,
+    selected: activeIndex,
     sidebar_width: null,
     sidebar_section_split: null,
     collapsed_space_keys: [],
@@ -417,17 +920,24 @@ export function resolvePaneArgv(pane) {
   if (agentSession) {
     if (agentSession.agent === "omp" || agentSession.source === "herdr:omp") {
       if (agentSession.kind === "path" && agentSession.value) {
-        return ["omp", "--resume", agentSession.value];
+        return ["omp", "--restore", agentSession.value];
       }
       return ["omp"];
+    }
+    if (agentSession.agent === "antigravity" || agentSession.source === "herdr:antigravity" || agentSession.agent === "agy") {
+      return ["agy"];
     }
   }
 
   if (pane.agent === "omp" || pane.app === "omp") {
-    if (Array.isArray(pane.argv) && pane.argv.includes("--resume")) {
+    if (Array.isArray(pane.argv) && (pane.argv.includes("--restore") || pane.argv.includes("--resume"))) {
       return pane.argv;
     }
     return ["omp"];
+  }
+
+  if (pane.agent === "antigravity" || pane.app === "antigravity" || pane.agent === "agy" || pane.app === "agy") {
+    return ["agy"];
   }
 
   if (Array.isArray(pane.argv) && pane.argv.length > 0) {
@@ -528,7 +1038,9 @@ export function reconcileSessionWithSnapshot(session, snapshot) {
           if (Array.isArray(snapP.argv) && snapP.argv.length > 0) {
             p.argv = snapP.argv;
           } else if (p.agent_session?.agent === "omp" && p.agent_session?.value) {
-            p.argv = ["omp", "--resume", p.agent_session.value];
+            p.argv = ["omp", "--restore", p.agent_session.value];
+          } else if (p.agent_session?.agent === "antigravity" || p.agent === "antigravity") {
+            p.argv = ["agy"];
           } else if (p.agent === "omp") {
             p.argv = ["omp"];
           }
@@ -537,5 +1049,490 @@ export function reconcileSessionWithSnapshot(session, snapshot) {
     }
   }
 
+  if (Array.isArray(result.workspaces)) {
+    result.workspaces = dedupeWorkspaces(result.workspaces);
+  }
+
   return result;
+}
+
+export const RESTORE_MARKER_SHARED_KEY = "session-restore:marker";
+export const RESTORE_MARKER_FILENAME = "session-restore-marker.json";
+
+let inMemoryRestoreMarker = null;
+
+export function getRestoreMarkerPath(baseDir) {
+  try {
+    const dir = baseDir || (typeof appHome === "function" ? appHome() : "");
+    if (!dir) return null;
+    return `${normalizePath(dir)}/${RESTORE_MARKER_FILENAME}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Gets the current restore marker from shared store, memory, or disk.
+ *
+ * @param {object} [options]
+ * @returns {{ appliedTimestamp: number, sessionTimestamp: number, restoredAt: number, version: number }|null}
+ */
+export function getRestoreMarker(options = {}) {
+  // 1. Try shared store
+  try {
+    const getShared = typeof options.shared === "function" ? options.shared : (typeof shared === "function" ? shared : null);
+    if (getShared) {
+      const s = getShared(RESTORE_MARKER_SHARED_KEY);
+      if (s && typeof s === "object") {
+        return s;
+      }
+    }
+  } catch {}
+
+  // 2. Try in-memory cache
+  if (inMemoryRestoreMarker) {
+    return inMemoryRestoreMarker;
+  }
+
+  // 3. Try reading marker file from disk
+  const markerPath = options.markerPath || getRestoreMarkerPath(options.appHomeDir);
+  if (markerPath) {
+    try {
+      if (typeof fs !== "undefined" && typeof fs.readFileSync === "function" && fs.existsSync(markerPath)) {
+        const raw = fs.readFileSync(markerPath, "utf8");
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          inMemoryRestoreMarker = parsed;
+          return parsed;
+        }
+      }
+    } catch {}
+  }
+
+  return null;
+}
+
+/**
+ * Persists the restore marker to memory, shared store, and marker file.
+ *
+ * @param {number} sessionTimestamp
+ * @param {object} [options]
+ * @returns {object} The persisted marker
+ */
+export function setRestoreMarker(sessionTimestamp, options = {}) {
+  const ts = typeof sessionTimestamp === "number" ? sessionTimestamp : Number(sessionTimestamp) || Date.now();
+  const marker = {
+    appliedTimestamp: ts,
+    sessionTimestamp: ts,
+    restoredAt: Date.now(),
+    version: 1,
+  };
+
+  inMemoryRestoreMarker = marker;
+
+  // Guard side effects during herdr-app check
+  const isChecking = typeof options.checking === "function" ? options.checking() : (typeof checking === "function" && checking());
+  if (isChecking && !options.force) {
+    return marker;
+  }
+
+  try {
+    const putShared = typeof options.setShared === "function" ? options.setShared : (typeof setShared === "function" ? setShared : null);
+    if (putShared) {
+      putShared(RESTORE_MARKER_SHARED_KEY, marker);
+    }
+  } catch {}
+
+  const markerPath = options.markerPath || getRestoreMarkerPath(options.appHomeDir);
+  if (markerPath) {
+    try {
+      if (typeof fs !== "undefined" && typeof fs.writeFileSync === "function") {
+        const dir = path.dirname(markerPath);
+        if (!fs.existsSync(dir)) {
+          fs.mkdirSync(dir, { recursive: true });
+        }
+        fs.writeFileSync(markerPath, JSON.stringify(marker, null, 2), "utf8");
+      }
+    } catch (err) {
+      console.warn("session-restore: failed to persist restore marker", err);
+    }
+  }
+
+  return marker;
+}
+
+/**
+ * Clears the restore marker.
+ *
+ * @param {object} [options]
+ */
+export function clearRestoreMarker(options = {}) {
+  inMemoryRestoreMarker = null;
+  try {
+    const putShared = typeof options.setShared === "function" ? options.setShared : (typeof setShared === "function" ? setShared : null);
+    if (putShared) {
+      putShared(RESTORE_MARKER_SHARED_KEY, null);
+    }
+  } catch {}
+
+  const markerPath = options.markerPath || getRestoreMarkerPath(options.appHomeDir);
+  if (markerPath) {
+    try {
+      if (typeof fs !== "undefined" && typeof fs.existsSync === "function" && fs.existsSync(markerPath)) {
+        fs.unlinkSync(markerPath);
+      }
+    } catch {}
+  }
+}
+
+/**
+ * Checks whether automatic restore is needed for a session.
+ * Returns false if the session was already restored (marker.appliedTimestamp >= session.timestamp).
+ *
+ * @param {object} session
+ * @param {object} [options]
+ * @returns {boolean}
+ */
+export function isRestoreNeeded(session, options = {}) {
+  if (!session || !Array.isArray(session.workspaces) || session.workspaces.length === 0) {
+    return false;
+  }
+  if (options.force) {
+    return true;
+  }
+  if (typeof session.timestamp === "number") {
+    const marker = getRestoreMarker(options);
+    if (
+      marker &&
+      typeof marker.appliedTimestamp === "number" &&
+      marker.appliedTimestamp >= session.timestamp
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Executes idempotent restoration of session workspaces.
+ *
+ * @param {object} session Schema Version 3 session object
+ * @param {object} [options] Options and host hooks
+ * @returns {Promise<{ success: boolean; spacesRestored: number; tabsRestored: number; skipped?: boolean }>}
+ */
+export async function applySessionRestore(session, options = {}) {
+  if (!session || !Array.isArray(session.workspaces) || session.workspaces.length === 0) {
+    return { success: false, spacesRestored: 0, tabsRestored: 0 };
+  }
+
+  // Idempotency check 1: Restore marker check (skip automatic restore if already restored)
+  if (!options.force && !isRestoreNeeded(session, options)) {
+    return { success: true, spacesRestored: 0, tabsRestored: 0, skipped: true };
+  }
+
+  let spacesRestored = 0;
+  let tabsRestored = 0;
+
+  const runCmd = typeof options.run === "function" ? options.run : () => {};
+  const notifyCmd = typeof options.notify === "function" ? options.notify : () => {};
+  const getSpaces = typeof options.spaces === "function" ? options.spaces : () => [];
+  const getPanes = typeof options.panes === "function" ? options.panes : () => [];
+  const getTerminals = typeof options.terminals === "function" ? options.terminals : () => [];
+  const getAgents = typeof options.agents === "function" ? options.agents : () => [];
+  const getFocus = typeof options.focused === "function" ? options.focused : () => null;
+
+  try {
+    const currentSpaces = getSpaces();
+    const currentPanes = getPanes();
+    const currentTerminals = getTerminals();
+    const currentAgents = getAgents();
+    const currentFocus = getFocus();
+
+    const liveContext = {
+      panes: currentPanes,
+      terminals: currentTerminals,
+      agents: currentAgents,
+    };
+
+    // Idempotency check 2: Collect keys of currently live spaces
+    const liveSpaceKeys = new Set();
+    for (const s of currentSpaces) {
+      const key = getWorkspaceKey(s, liveContext);
+      if (key) liveSpaceKeys.add(key);
+    }
+
+    // Dedupe input workspaces as well
+    const candidateWorkspaces = dedupeWorkspaces(session.workspaces);
+
+    const userTouched = isPaneTouchedByUser(
+      currentSpaces,
+      currentPanes,
+      currentTerminals,
+      currentFocus,
+    );
+
+    let canReuseFirst =
+      !userTouched &&
+      Array.isArray(currentSpaces) &&
+      currentSpaces.length === 1 &&
+      (currentSpaces[0].tabs?.length || 0) <= 1;
+
+    let dummySpaceToClose = null;
+    const knownSpaceIds = new Set((currentSpaces || []).map((s) => s.id));
+    const restoredSpaceIds = [];
+
+    for (let wIdx = 0; wIdx < candidateWorkspaces.length; wIdx++) {
+      const ws = candidateWorkspaces[wIdx];
+      const wsKey = getWorkspaceKey(ws);
+
+      // Skip every workspace whose key is already live!
+      if (wsKey && liveSpaceKeys.has(wsKey)) {
+        const existingSpace = currentSpaces.find(
+          (s) => getWorkspaceKey(s, liveContext) === wsKey,
+        );
+        if (existingSpace) {
+          restoredSpaceIds.push(existingSpace.id);
+        }
+        if (wIdx === 0) {
+          canReuseFirst = false;
+        }
+        continue;
+      }
+
+      let spaceTargetId = null;
+
+      const tabs = Array.isArray(ws.tabs) ? ws.tabs : [];
+      const firstTab = tabs[0];
+      const firstTabPanes = firstTab?.panes || {};
+      const firstTabPaneKeys = Object.keys(firstTabPanes);
+      const primaryPane = firstTabPaneKeys.length > 0 ? firstTabPanes[firstTabPaneKeys[0]] : null;
+      const primaryArgv = resolvePaneArgv(primaryPane);
+      const firstFolder = primaryPane?.cwd || ws.identity_cwd || undefined;
+      const firstTabTitle =
+        firstTab?.custom_name ||
+        (primaryPane?.label && !isIdleShell(primaryPane.label) && primaryPane.label !== "terminal"
+          ? primaryPane.label
+          : undefined);
+
+      if (wIdx === 0 && canReuseFirst && (!primaryArgv || primaryArgv.length === 0)) {
+        // Pristine initial space with idle default shell can be reused directly
+        spaceTargetId = currentSpaces[0].id;
+        restoredSpaceIds.push(spaceTargetId);
+        if (ws.custom_name) {
+          try {
+            runCmd("space.rename", { id: spaceTargetId, name: ws.custom_name });
+          } catch (err) {
+            console.warn("session-restore: space.rename failed", err);
+          }
+        }
+        if (firstTabTitle) {
+          try {
+            runCmd("tab.rename", {
+              id: currentSpaces[0]?.tabs?.[0]?.id || undefined,
+              name: firstTabTitle,
+            });
+          } catch (err) {
+            console.warn("session-restore: tab.rename failed", err);
+          }
+        }
+        spacesRestored++;
+        tabsRestored++;
+        if (wsKey) liveSpaceKeys.add(wsKey);
+
+        // Restore any extra split panes in tab 0
+        for (let pIdx = 1; pIdx < firstTabPaneKeys.length; pIdx++) {
+          const extraPane = firstTabPanes[firstTabPaneKeys[pIdx]];
+          const extraFolder = extraPane?.cwd || firstFolder;
+          const extraArgv = resolvePaneArgv(extraPane);
+          try {
+            runCmd("terminal.open", {
+              folder: extraFolder,
+              argv: extraArgv,
+              place: "right",
+              name: extraPane?.label || undefined,
+            });
+          } catch {
+            try {
+              runCmd("pane.split", { direction: "right", argv: extraArgv });
+            } catch (err) {
+              console.warn("session-restore: pane.split failed", err);
+            }
+          }
+        }
+      } else {
+        // Requirement 4: Log/skip instead of retrying when space.new fails
+        try {
+          runCmd("space.new", {
+            name: ws.custom_name || undefined,
+            folder: firstFolder,
+            tab: firstTabTitle || undefined,
+            argv: primaryArgv || undefined,
+            machine: ws.machine || undefined,
+            focus: false,
+          });
+        } catch (err) {
+          console.warn(
+            "session-restore: space.new failed for workspace",
+            ws.custom_name || firstFolder,
+            err,
+          );
+          continue;
+        }
+
+        spacesRestored++;
+        tabsRestored++;
+        if (wsKey) liveSpaceKeys.add(wsKey);
+
+        const updatedSpaces = getSpaces();
+        const newlyCreatedSpace =
+          (updatedSpaces || []).find((s) => !knownSpaceIds.has(s.id)) ||
+          updatedSpaces[updatedSpaces.length - 1];
+
+        if (newlyCreatedSpace) {
+          spaceTargetId = newlyCreatedSpace.id;
+          knownSpaceIds.add(newlyCreatedSpace.id);
+          restoredSpaceIds.push(spaceTargetId);
+        }
+
+        if (wIdx === 0 && canReuseFirst && !dummySpaceToClose) {
+          dummySpaceToClose = currentSpaces[0].id;
+        }
+
+        // Restore any extra split panes in first tab
+        for (let pIdx = 1; pIdx < firstTabPaneKeys.length; pIdx++) {
+          const extraPane = firstTabPanes[firstTabPaneKeys[pIdx]];
+          const extraFolder = extraPane?.cwd || firstFolder;
+          const extraArgv = resolvePaneArgv(extraPane);
+          try {
+            runCmd("terminal.open", {
+              folder: extraFolder,
+              argv: extraArgv,
+              place: "right",
+              name: extraPane?.label || undefined,
+            });
+          } catch {
+            try {
+              runCmd("pane.split", { direction: "right", argv: extraArgv });
+            } catch (err) {
+              console.warn("session-restore: pane.split failed", err);
+            }
+          }
+        }
+      }
+
+      // Restore tabs 1..n
+      for (let tIdx = 1; tIdx < tabs.length; tIdx++) {
+        const tab = tabs[tIdx];
+        const tabPanes = tab?.panes || {};
+        const tabPaneKeys = Object.keys(tabPanes);
+        const tabPrimaryPane = tabPaneKeys.length > 0 ? tabPanes[tabPaneKeys[0]] : null;
+        const tabArgv = resolvePaneArgv(tabPrimaryPane);
+        const tabFolder = tabPrimaryPane?.cwd || ws.identity_cwd || undefined;
+        const tabTitle =
+          tab?.custom_name ||
+          (tabPrimaryPane?.label &&
+          !isIdleShell(tabPrimaryPane.label) &&
+          tabPrimaryPane.label !== "terminal"
+            ? tabPrimaryPane.label
+            : undefined);
+
+        try {
+          runCmd("tab.new", {
+            folder: tabFolder,
+            name: tabTitle,
+            argv: tabArgv || undefined,
+            space: spaceTargetId || undefined,
+          });
+          tabsRestored++;
+        } catch (err) {
+          console.warn("session-restore: tab.new failed", err);
+          continue;
+        }
+
+        for (let pIdx = 1; pIdx < tabPaneKeys.length; pIdx++) {
+          const extraPane = tabPanes[tabPaneKeys[pIdx]];
+          const extraFolder = extraPane?.cwd || tabFolder;
+          const extraArgv = resolvePaneArgv(extraPane);
+          try {
+            runCmd("terminal.open", {
+              folder: extraFolder,
+              argv: extraArgv,
+              place: "right",
+              name: extraPane?.label || undefined,
+            });
+          } catch {
+            try {
+              runCmd("pane.split", { direction: "right", argv: extraArgv });
+            } catch (err) {
+              console.warn("session-restore: pane.split failed", err);
+            }
+          }
+        }
+      }
+    }
+
+    if (dummySpaceToClose) {
+      try {
+        runCmd("space.close", { id: dummySpaceToClose, confirmed: true });
+      } catch (err) {
+        console.warn("session-restore: closing initial dummy space failed", err);
+      }
+    }
+
+    // Restore active workspace and active tab selection
+    if (restoredSpaceIds.length > 0) {
+      const targetSpaceIdx = Math.min(
+        Math.max(0, session.active || 0),
+        restoredSpaceIds.length - 1,
+      );
+      const targetSpaceId = restoredSpaceIds[targetSpaceIdx];
+      if (targetSpaceId) {
+        try {
+          runCmd("space.select", { id: targetSpaceId });
+        } catch {}
+      } else {
+        try {
+          runCmd("space.select", { index: targetSpaceIdx });
+        } catch {}
+      }
+
+      const activeWs = candidateWorkspaces[targetSpaceIdx];
+      if (activeWs && Array.isArray(activeWs.tabs) && activeWs.tabs.length > 0) {
+        const targetTabIdx = Math.min(
+          Math.max(0, activeWs.active_tab || 0),
+          activeWs.tabs.length - 1,
+        );
+        try {
+          runCmd("tab.select", { index: targetTabIdx });
+        } catch {}
+      }
+    }
+
+    // Persist restore marker timestamp upon successful execution
+    if (session.timestamp) {
+      setRestoreMarker(session.timestamp, options);
+    }
+
+    if (spacesRestored > 0) {
+      notifyCmd({
+        title: "Session Restore",
+        body: `Restored ${spacesRestored} workspace(s) and ${tabsRestored} tab(s) from previous session.`,
+        level: "info",
+      });
+    }
+
+    return {
+      success: true,
+      spacesRestored,
+      tabsRestored,
+    };
+  } catch (error) {
+    console.error("session-restore: error during restoration", error);
+    notifyCmd({
+      title: "Session Restore Error",
+      body: String(error?.message || error),
+      level: "error",
+    });
+    return { success: false, spacesRestored, tabsRestored };
+  }
 }

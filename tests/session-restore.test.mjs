@@ -2,6 +2,8 @@
 // Run: node --test tests/session-restore.test.mjs
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 
 import {
   isIdleShell,
@@ -15,6 +17,21 @@ import {
   resolvePaneArgv,
   reconcileSessionWithSnapshot,
   normalizePath,
+  cleanTitle,
+  getOmpSessionSlug,
+  parseOmpSessionHeader,
+  scoreOmpSessionMatch,
+  discoverOmpSession,
+  clearSessionDiscoveryCache,
+  getWorkspaceKey,
+  dedupeWorkspaces,
+  isRestoreNeeded,
+  getRestoreMarker,
+  setRestoreMarker,
+  clearRestoreMarker,
+  applySessionRestore,
+  RESTORE_MARKER_SHARED_KEY,
+  RESTORE_MARKER_FILENAME,
 } from "../model.js";
 
 test("isIdleShell correctly identifies shell binaries", () => {
@@ -122,7 +139,7 @@ test("resolveAgentSession extracts and synthesizes session JSONL paths", () => {
 test("resolveEffectiveArgv synthesizes relaunch commands", () => {
   const sessionPath = "C:\\Users\\test\\.omp\\agent\\sessions\\session.jsonl";
 
-  // OMP with session path -> --resume
+  // OMP with session path -> --restore
   assert.deepEqual(
     resolveEffectiveArgv(
       null,
@@ -130,7 +147,7 @@ test("resolveEffectiveArgv synthesizes relaunch commands", () => {
       "omp",
       { source: "herdr:omp", agent: "omp", kind: "path", value: sessionPath },
     ),
-    ["omp", "--resume", sessionPath],
+    ["omp", "--restore", sessionPath],
   );
 
   // OMP without path -> bare omp
@@ -243,7 +260,7 @@ test("captureSession serializes full Schema Version 3 state with agent records",
   const pane1 = ws.tabs[0].panes["1"];
   assert.equal(pane1.agent, "omp");
   assert.equal(pane1.label, "π > 󰍩 PROMPT: Fix delegation prompt");
-  assert.deepEqual(pane1.argv, ["omp", "--resume", sessionPath]);
+  assert.deepEqual(pane1.argv, ["omp", "--restore", sessionPath]);
   assert.deepEqual(pane1.agent_session, {
     source: "herdr:omp",
     agent: "omp",
@@ -319,7 +336,7 @@ test("resolvePaneArgv translates agent_session into relaunch command for restore
   };
   assert.deepEqual(resolvePaneArgv(paneWithSession), [
     "omp",
-    "--resume",
+    "--restore",
     "C:\\sessions\\test.jsonl",
   ]);
 
@@ -402,7 +419,7 @@ test("reconcileSessionWithSnapshot restores stripped agent state after app rewri
     kind: "path",
     value: sessionPath,
   });
-  assert.deepEqual(pane1.argv, ["omp", "--resume", sessionPath]);
+  assert.deepEqual(pane1.argv, ["omp", "--restore", sessionPath]);
   assert.equal(
     healed.workspaces[0].tabs[0].custom_name,
     "1 · PROMPT: Fix delegation prompt",
@@ -481,7 +498,7 @@ test("headless harness: persisted agent pane round-trips to relaunch commands wi
     const ws = sessionToRestore.workspaces[0];
     const firstPane = ws.tabs[0].panes["1"];
     const argv0 = resolvePaneArgv(firstPane);
-    assert.deepEqual(argv0, ["omp", "--resume", sessionPath]);
+    assert.deepEqual(argv0, ["omp", "--restore", sessionPath]);
 
     // Untouched space allows closing initial dummy space after spawning configured space
     mockRun("space.new", {
@@ -508,7 +525,7 @@ test("headless harness: persisted agent pane round-trips to relaunch commands wi
     assert.equal(recordedCommands.length, 3);
     assert.equal(recordedCommands[0].cmd, "space.new");
     assert.equal(recordedCommands[0].args.tab, "chief-agent");
-    assert.deepEqual(recordedCommands[0].args.argv, ["omp", "--resume", sessionPath]);
+    assert.deepEqual(recordedCommands[0].args.argv, ["omp", "--restore", sessionPath]);
     assert.equal(recordedCommands[1].cmd, "space.close");
     assert.equal(recordedCommands[1].args.id, "init-1");
     assert.equal(recordedCommands[2].cmd, "terminal.open");
@@ -550,3 +567,627 @@ test("headless harness: persisted agent pane round-trips to relaunch commands wi
     assert.equal(recordedCommands.length, 1);
   }
 });
+
+test("cleanTitle and getOmpSessionSlug format sessions and titles correctly", () => {
+  // Strips shell prompts, tab indices, icon glyphs
+  assert.equal(
+    cleanTitle("π > 󰆓 SESS: Fix herdr OMP session restore on Windows"),
+    "SESS: Fix herdr OMP session restore on Windows",
+  );
+  assert.equal(
+    cleanTitle("1 · 󰗴 TITLE: Fix herdr theme loading"),
+    "TITLE: Fix herdr theme loading",
+  );
+  assert.equal(
+    cleanTitle("  >  2 - Task title  "),
+    "Task title",
+  );
+
+  // Slug derivation
+  assert.equal(
+    getOmpSessionSlug(
+      "C:/Users/a5134005/hungquangnguyen/FSP/bunny-chief-of-staff",
+      "C:/Users/a5134005",
+    ),
+    "-hungquangnguyen-FSP-bunny-chief-of-staff",
+  );
+  assert.equal(
+    getOmpSessionSlug("C:/Users/a5134005", "C:/Users/a5134005"),
+    "-",
+  );
+  assert.equal(
+    getOmpSessionSlug("C:/tmp/project", "C:/Users/a5134005"),
+    "-tmp-project",
+  );
+});
+
+test("discoverOmpSession performs exact-cwd match and ignores mismatched cwds", (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-omp-discovery-${Date.now()}`);
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(() => {
+    try {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    } catch {}
+  });
+
+  const homeDir = "C:/Users/testuser";
+  const repoA = "C:/Users/testuser/repo-a";
+  const repoB = "C:/Users/testuser/repo-b";
+
+  const slugDirA = path.join(tmpBase, "-repo-a");
+  const slugDirB = path.join(tmpBase, "-repo-b");
+  fs.mkdirSync(slugDirA, { recursive: true });
+  fs.mkdirSync(slugDirB, { recursive: true });
+
+  const fileA = path.join(slugDirA, "2026-11-30T01-00-00-000Z_uuid-a.jsonl");
+  const contentA =
+    JSON.stringify({ type: "title", v: 1, title: "Session A" }) + "\n" +
+    JSON.stringify({ type: "session", version: 3, id: "uuid-a", cwd: repoA, timestamp: "2026-11-30T01:00:00.000Z" }) + "\n";
+  fs.writeFileSync(fileA, contentA, "utf8");
+
+  const fileB = path.join(slugDirB, "2026-11-30T02-00-00-000Z_uuid-b.jsonl");
+  const contentB =
+    JSON.stringify({ type: "title", v: 1, title: "Session B" }) + "\n" +
+    JSON.stringify({ type: "session", version: 3, id: "uuid-b", cwd: repoB, timestamp: "2026-11-30T02:00:00.000Z" }) + "\n";
+  fs.writeFileSync(fileB, contentB, "utf8");
+
+  const discoveredA = discoverOmpSession(
+    { cwd: repoA },
+    { sessionsDir: tmpBase, homeDir, bypassCache: true },
+  );
+  assert.equal(normalizePath(discoveredA), normalizePath(fileA));
+
+  const discoveredB = discoverOmpSession(
+    { cwd: repoB },
+    { sessionsDir: tmpBase, homeDir, bypassCache: true },
+  );
+  assert.equal(normalizePath(discoveredB), normalizePath(fileB));
+});
+
+test("discoverOmpSession title disambiguation between two sessions in the same cwd", (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-omp-title-${Date.now()}`);
+  const slugDir = path.join(tmpBase, "-repo");
+  fs.mkdirSync(slugDir, { recursive: true });
+  t.after(() => {
+    try {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    } catch {}
+  });
+
+  const repo = "C:/Users/testuser/repo";
+
+  // Older session 1
+  const file1 = path.join(slugDir, "2026-11-30T01-00-00-000Z_uuid-1.jsonl");
+  const content1 =
+    JSON.stringify({ type: "title", v: 1, title: "󰆓 SESS: Fix herdr OMP session restore on Windows", updatedAt: "2026-11-30T01:00:00.000Z" }) + "\n" +
+    JSON.stringify({ type: "session", version: 3, id: "uuid-1", cwd: repo, timestamp: "2026-11-30T01:00:00.000Z" }) + "\n";
+  fs.writeFileSync(file1, content1, "utf8");
+
+  // Newer session 2
+  const file2 = path.join(slugDir, "2026-11-30T02-00-00-000Z_uuid-2.jsonl");
+  const content2 =
+    JSON.stringify({ type: "title", v: 1, title: "󰗴 TITLE: Fix herdr theme loading lag", updatedAt: "2026-11-30T02:00:00.000Z" }) + "\n" +
+    JSON.stringify({ type: "session", version: 3, id: "uuid-2", cwd: repo, timestamp: "2026-11-30T02:00:00.000Z" }) + "\n";
+  fs.writeFileSync(file2, content2, "utf8");
+
+  // Title matching session 1 selects session 1 even though session 2 is newer
+  const match1 = discoverOmpSession(
+    { cwd: repo, title: "π > 󰆓 SESS: Fix herdr OMP session restore on Windows" },
+    { sessionsDir: tmpBase, homeDir: "C:/Users/testuser", bypassCache: true },
+  );
+  assert.equal(normalizePath(match1), normalizePath(file1));
+
+  // Title matching session 2 selects session 2
+  const match2 = discoverOmpSession(
+    { cwd: repo, title: "Fix herdr theme loading lag" },
+    { sessionsDir: tmpBase, homeDir: "C:/Users/testuser", bypassCache: true },
+  );
+  assert.equal(normalizePath(match2), normalizePath(file2));
+});
+
+test("discoverOmpSession newest-wins tie-break when titles are equal or not specified", (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-omp-tiebreak-${Date.now()}`);
+  const slugDir = path.join(tmpBase, "-repo");
+  fs.mkdirSync(slugDir, { recursive: true });
+  t.after(() => {
+    try {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    } catch {}
+  });
+
+  const repo = "C:/Users/testuser/repo";
+
+  const fileOld = path.join(slugDir, "2026-11-30T01-00-00-000Z_uuid-old.jsonl");
+  const contentOld =
+    JSON.stringify({ type: "title", v: 1, title: "Common task", updatedAt: "2026-11-30T01:00:00.000Z" }) + "\n" +
+    JSON.stringify({ type: "session", version: 3, id: "uuid-old", cwd: repo, timestamp: "2026-11-30T01:00:00.000Z" }) + "\n";
+  fs.writeFileSync(fileOld, contentOld, "utf8");
+
+  const fileNew = path.join(slugDir, "2026-11-30T03-00-00-000Z_uuid-new.jsonl");
+  const contentNew =
+    JSON.stringify({ type: "title", v: 1, title: "Common task", updatedAt: "2026-11-30T03:00:00.000Z" }) + "\n" +
+    JSON.stringify({ type: "session", version: 3, id: "uuid-new", cwd: repo, timestamp: "2026-11-30T03:00:00.000Z" }) + "\n";
+  fs.writeFileSync(fileNew, contentNew, "utf8");
+
+  const result = discoverOmpSession(
+    { cwd: repo, title: "Common task" },
+    { sessionsDir: tmpBase, homeDir: "C:/Users/testuser", bypassCache: true },
+  );
+  assert.equal(normalizePath(result), normalizePath(fileNew));
+});
+
+test("discoverOmpSession no-match fallback degrades to bare ['omp']", () => {
+  const emptyBase = path.join(process.cwd(), ".tmp", "non-existent-sessions-dir");
+
+  const result = discoverOmpSession(
+    { cwd: "C:/nonexistent/path" },
+    { sessionsDir: emptyBase, bypassCache: true },
+  );
+  assert.equal(result, null);
+
+  const agentSession = resolveAgentSession(
+    { cwd: "C:/nonexistent/path" },
+    null,
+    null,
+    "omp",
+    { sessionsDir: emptyBase, bypassCache: true },
+  );
+  assert.deepEqual(agentSession, {
+    source: "herdr:omp",
+    agent: "omp",
+    kind: "path",
+    value: null,
+  });
+
+  const argv = resolveEffectiveArgv(null, null, "omp", agentSession);
+  assert.deepEqual(argv, ["omp"]);
+
+  const paneArgv = resolvePaneArgv({ agent_session: agentSession });
+  assert.deepEqual(paneArgv, ["omp"]);
+});
+
+test("discoverOmpSession bounds work with read cap (maxFiles)", (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-omp-cap-${Date.now()}`);
+  const slugDir = path.join(tmpBase, "-capped-repo");
+  fs.mkdirSync(slugDir, { recursive: true });
+  t.after(() => {
+    try {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    } catch {}
+  });
+
+  const repo = "C:/Users/testuser/capped-repo";
+
+  // Generate 25 session files
+  for (let i = 1; i <= 25; i++) {
+    const pad = String(i).padStart(2, "0");
+    const filename = `2026-11-30T01-${pad}-00-000Z_uuid-${pad}.jsonl`;
+    const content =
+      JSON.stringify({ type: "title", v: 1, title: `Task ${pad}` }) + "\n" +
+      JSON.stringify({ type: "session", version: 3, id: `uuid-${pad}`, cwd: repo }) + "\n";
+    fs.writeFileSync(path.join(slugDir, filename), content, "utf8");
+  }
+
+  const report = {};
+  const inspectedFiles = [];
+
+  discoverOmpSession(
+    { cwd: repo, title: "Task 01" },
+    {
+      sessionsDir: tmpBase,
+      homeDir: "C:/Users/testuser",
+      maxFiles: 5,
+      bypassCache: true,
+      report,
+      onInspectFile: (filePath) => inspectedFiles.push(filePath),
+    },
+  );
+
+  assert.equal(report.readCount, 5, "Must respect maxFiles cap");
+  assert.equal(inspectedFiles.length, 5);
+});
+
+test("antigravity agent launches plain agy", () => {
+  // detectAgent recognizes antigravity and agy
+  assert.equal(detectAgent({ app: "antigravity" }, null, null), "antigravity");
+  assert.equal(detectAgent({ app: "agy" }, null, null), "antigravity");
+  assert.equal(detectAgent(null, { agent: "antigravity" }, null), "antigravity");
+  assert.equal(
+    detectAgent(null, { foreground: { name: "agy.exe" } }, null),
+    "antigravity",
+  );
+
+  // resolveAgentSession produces plain record without inventing session path
+  const session = resolveAgentSession(null, null, null, "antigravity");
+  assert.deepEqual(session, {
+    source: "herdr:antigravity",
+    agent: "antigravity",
+    kind: "path",
+    value: null,
+  });
+
+  // resolveEffectiveArgv & resolvePaneArgv return ["agy"]
+  assert.deepEqual(resolveEffectiveArgv(null, null, "antigravity", session), ["agy"]);
+  assert.deepEqual(resolvePaneArgv({ agent: "antigravity" }), ["agy"]);
+  assert.deepEqual(resolvePaneArgv({ agent_session: session }), ["agy"]);
+});
+
+test("discoverOmpSession in-memory cache avoids redundant disk reads within TTL", (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-omp-cache-${Date.now()}`);
+  const slugDir = path.join(tmpBase, "-cached-repo");
+  fs.mkdirSync(slugDir, { recursive: true });
+  t.after(() => {
+    try {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    } catch {}
+    clearSessionDiscoveryCache();
+  });
+
+  const repo = "C:/Users/testuser/cached-repo";
+  const file = path.join(slugDir, "2026-11-30T01-00-00-000Z_uuid-cache.jsonl");
+  const content =
+    JSON.stringify({ type: "title", v: 1, title: "Cached Task" }) + "\n" +
+    JSON.stringify({ type: "session", version: 3, id: "uuid-cache", cwd: repo }) + "\n";
+  fs.writeFileSync(file, content, "utf8");
+
+  clearSessionDiscoveryCache();
+
+  let readCount = 0;
+  const opt = {
+    sessionsDir: tmpBase,
+    homeDir: "C:/Users/testuser",
+    onInspectFile: () => readCount++,
+  };
+
+  // First call reads from disk
+  const res1 = discoverOmpSession({ cwd: repo, title: "Cached Task" }, opt);
+  assert.equal(normalizePath(res1), normalizePath(file));
+  assert.equal(readCount, 1);
+
+  // Second call uses in-memory cache (no file read)
+  const res2 = discoverOmpSession({ cwd: repo, title: "Cached Task" }, opt);
+  assert.equal(normalizePath(res2), normalizePath(file));
+  assert.equal(readCount, 1, "Cache hit must not inspect files again");
+});
+
+test("restore applied twice with the same session creates spaces only the first time", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-restore-twice-${Date.now()}`);
+  const markerFile = path.join(tmpBase, "session-restore-marker.json");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(() => {
+    try {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    } catch {}
+    clearRestoreMarker({ markerPath: markerFile });
+  });
+
+  clearRestoreMarker({ markerPath: markerFile });
+
+  let liveSpaces = [
+    { id: "init-space-1", folder: "C:/Users/default", tabs: [{ id: "tab-init" }] },
+  ];
+  const livePanes = [{ pane: "1", tab: "tab-init", cwd: "C:/Users/default" }];
+  const liveTerminals = [{ address: "term-init", turn: 0, cwd: "C:/Users/default", foreground: { name: "nu.exe" } }];
+
+  const commands = [];
+  let nextId = 100;
+  const mockRun = (cmd, args) => {
+    commands.push({ cmd, args });
+    if (cmd === "space.new") {
+      const newSpace = {
+        id: `space-${nextId++}`,
+        custom_name: args.name,
+        folder: args.folder,
+        tabs: [{ id: `tab-${nextId}`, custom_name: args.tab }],
+      };
+      liveSpaces.push(newSpace);
+    } else if (cmd === "space.rename") {
+      const target = liveSpaces.find((s) => s.id === args.id);
+      if (target) {
+        target.custom_name = args.name;
+        target.folder = "C:/Users/hungnguyen";
+        livePanes[0].cwd = "C:/Users/hungnguyen";
+      }
+    }
+  };
+
+  const session = {
+    version: 3,
+    timestamp: 1732950000000,
+    active: 0,
+    workspaces: [
+      {
+        custom_name: "hungnguyen",
+        identity_cwd: "C:/Users/hungnguyen",
+        tabs: [
+          {
+            custom_name: "hungnguyen",
+            panes: {
+              "1": {
+                cwd: "C:/Users/hungnguyen",
+                label: "nu.exe",
+                argv: ["nu.exe"],
+              },
+            },
+          },
+        ],
+      },
+      {
+        custom_name: "rvcadmin",
+        identity_cwd: "C:/Users/rvcadmin",
+        tabs: [
+          {
+            custom_name: "rvcadmin",
+            panes: {
+              "1": {
+                cwd: "C:/Users/rvcadmin",
+                label: "nu.exe",
+                argv: ["nu.exe"],
+              },
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  const env = {
+    run: mockRun,
+    spaces: () => liveSpaces,
+    panes: () => livePanes,
+    terminals: () => liveTerminals,
+    agents: () => [],
+    focused: () => null,
+    markerPath: markerFile,
+  };
+
+  // First restore call
+  const firstResult = await applySessionRestore(session, env);
+  assert.equal(firstResult.success, true);
+  assert.equal(firstResult.spacesRestored, 2);
+  const spaceNewCallsFirst = commands.filter((c) => c.cmd === "space.new").length;
+
+  // Second restore call with identical session
+  const secondResult = await applySessionRestore(session, env);
+  assert.equal(secondResult.success, true);
+  assert.equal(secondResult.skipped, true);
+  assert.equal(secondResult.spacesRestored, 0);
+
+  const spaceNewCallsSecond = commands.filter((c) => c.cmd === "space.new").length;
+  assert.equal(spaceNewCallsSecond, spaceNewCallsFirst, "No additional space.new commands on second restore");
+
+  // Even if forced on second restore, key deduplication prevents recreating existing spaces
+  const forcedResult = await applySessionRestore(session, { ...env, force: true });
+  assert.equal(forcedResult.success, true);
+  assert.equal(forcedResult.spacesRestored, 0, "Forced restore must create 0 duplicate spaces when all exist");
+  const spaceNewCallsForced = commands.filter((c) => c.cmd === "space.new").length;
+  assert.equal(spaceNewCallsForced, spaceNewCallsFirst, "Key dedupe prevents duplicate spaces even when forced");
+});
+
+test("restore does nothing when every workspace already exists", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-restore-exists-${Date.now()}`);
+  const markerFile = path.join(tmpBase, "session-restore-marker.json");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(() => {
+    try {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    } catch {}
+    clearRestoreMarker({ markerPath: markerFile });
+  });
+
+  clearRestoreMarker({ markerPath: markerFile });
+
+  // Live spaces already have hungnguyen and rvcadmin
+  const liveSpaces = [
+    {
+      id: "live-space-1",
+      custom_name: "hungnguyen",
+      folder: "C:/Users/hungnguyen",
+      tabs: [{ id: "tab-1", custom_name: "hungnguyen" }],
+    },
+    {
+      id: "live-space-2",
+      custom_name: "rvcadmin",
+      folder: "C:/Users/rvcadmin",
+      tabs: [{ id: "tab-2", custom_name: "rvcadmin" }],
+    },
+  ];
+  const livePanes = [
+    { pane: "1", tab: "tab-1", cwd: "C:/Users/hungnguyen" },
+    { pane: "2", tab: "tab-2", cwd: "C:/Users/rvcadmin" },
+  ];
+  const liveTerminals = [
+    { address: "term-1", cwd: "C:/Users/hungnguyen", foreground: { name: "nu.exe" } },
+    { address: "term-2", cwd: "C:/Users/rvcadmin", foreground: { name: "nu.exe" } },
+  ];
+
+  const commands = [];
+  const mockRun = (cmd, args) => {
+    commands.push({ cmd, args });
+  };
+
+  const session = {
+    version: 3,
+    timestamp: 1732951000000,
+    active: 0,
+    workspaces: [
+      {
+        custom_name: "hungnguyen",
+        identity_cwd: "C:/Users/hungnguyen",
+        tabs: [
+          {
+            custom_name: "hungnguyen",
+            panes: {
+              "1": { cwd: "C:/Users/hungnguyen", label: "nu.exe" },
+            },
+          },
+        ],
+      },
+      {
+        custom_name: "rvcadmin",
+        identity_cwd: "C:/Users/rvcadmin",
+        tabs: [
+          {
+            custom_name: "rvcadmin",
+            panes: {
+              "1": { cwd: "C:/Users/rvcadmin", label: "nu.exe" },
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  // Run with force: true so it checks live space keys instead of skipping on marker
+  const result = await applySessionRestore(session, {
+    force: true,
+    run: mockRun,
+    spaces: () => liveSpaces,
+    panes: () => livePanes,
+    terminals: () => liveTerminals,
+    agents: () => [],
+    focused: () => null,
+    markerPath: markerFile,
+  });
+
+  assert.equal(result.success, true);
+  assert.equal(result.spacesRestored, 0);
+  assert.equal(result.tabsRestored, 0);
+
+  const spaceNewCalls = commands.filter((c) => c.cmd === "space.new");
+  assert.equal(spaceNewCalls.length, 0, "Must not create any spaces when every workspace is already live");
+});
+
+test("capture dedupes a session containing 3 identical workspaces down to 1", () => {
+  // 3 identical spaces representing the duplication runaway bug reported by the engineer
+  const duplicateSpaces = [
+    { id: "space-1", custom_name: "hungnguyen", folder: "C:/Users/hungnguyen", tabs: [{ id: "tab-1", custom_name: "hungnguyen" }] },
+    { id: "space-2", custom_name: "hungnguyen", folder: "C:/Users/hungnguyen", tabs: [{ id: "tab-2", custom_name: "hungnguyen" }] },
+    { id: "space-3", custom_name: "hungnguyen", folder: "C:/Users/hungnguyen", tabs: [{ id: "tab-3", custom_name: "hungnguyen" }] },
+  ];
+  const duplicatePanes = [
+    { pane: "1", tab: "tab-1", cwd: "C:/Users/hungnguyen", terminal: "term-1" },
+    { pane: "2", tab: "tab-2", cwd: "C:/Users/hungnguyen", terminal: "term-2" },
+    { pane: "3", tab: "tab-3", cwd: "C:/Users/hungnguyen", terminal: "term-3" },
+  ];
+  const duplicateTerminals = [
+    { address: "term-1", cwd: "C:/Users/hungnguyen", foreground: { name: "nu.exe" } },
+    { address: "term-2", cwd: "C:/Users/hungnguyen", foreground: { name: "nu.exe" } },
+    { address: "term-3", cwd: "C:/Users/hungnguyen", foreground: { name: "nu.exe" } },
+  ];
+
+  // Capture session should deduplicate 3 spaces into 1
+  const session = captureSession(
+    duplicateSpaces,
+    duplicatePanes,
+    duplicateTerminals,
+    null,
+    [],
+  );
+
+  assert.equal(session.workspaces.length, 1, "Must collapse 3 identical workspaces down to 1");
+  assert.equal(session.workspaces[0].custom_name, "hungnguyen");
+  assert.equal(normalizePath(session.workspaces[0].identity_cwd), "C:/Users/hungnguyen");
+
+  // Also test direct dedupeWorkspaces helper
+  const rawWorkspaces = [
+    {
+      custom_name: "hungnguyen",
+      identity_cwd: "C:/Users/hungnguyen",
+      tabs: [{ panes: { "1": { cwd: "C:/Users/hungnguyen", label: "nu.exe" } } }],
+    },
+    {
+      custom_name: "hungnguyen",
+      identity_cwd: "C:/Users/hungnguyen",
+      tabs: [{ panes: { "1": { cwd: "C:/Users/hungnguyen", label: "nu.exe" } } }],
+    },
+    {
+      custom_name: "hungnguyen",
+      identity_cwd: "C:/Users/hungnguyen",
+      tabs: [{ panes: { "1": { cwd: "C:/Users/hungnguyen", label: "nu.exe" } } }],
+    },
+  ];
+  const deduped = dedupeWorkspaces(rawWorkspaces);
+  assert.equal(deduped.length, 1, "dedupeWorkspaces collapses 3 identical workspaces to 1");
+});
+
+test("the marker blocks automatic restore on re-init but not a manual restore", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-marker-blocks-${Date.now()}`);
+  const markerFile = path.join(tmpBase, "session-restore-marker.json");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(() => {
+    try {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    } catch {}
+    clearRestoreMarker({ markerPath: markerFile });
+  });
+
+  clearRestoreMarker({ markerPath: markerFile });
+
+  const sessionTimestamp = 1732952000000;
+  const session = {
+    version: 3,
+    timestamp: sessionTimestamp,
+    workspaces: [
+      {
+        custom_name: "worker",
+        identity_cwd: "C:/Users/test/worker",
+        tabs: [{ custom_name: "main", panes: { "1": { cwd: "C:/Users/test/worker" } } }],
+      },
+    ],
+  };
+
+  const markerOptions = { markerPath: markerFile };
+
+  // Initial state: no marker -> automatic restore is needed
+  assert.equal(isRestoreNeeded(session, markerOptions), true);
+
+  // Set marker to applied session timestamp (simulating successful restore or previous run)
+  setRestoreMarker(sessionTimestamp, markerOptions);
+
+  const readMarker = getRestoreMarker(markerOptions);
+  assert.ok(readMarker, "Marker must exist on disk / memory");
+  assert.equal(readMarker.appliedTimestamp, sessionTimestamp);
+  assert.equal(readMarker.sessionTimestamp, sessionTimestamp);
+
+  // Automatic check on re-init with same timestamp -> blocked!
+  assert.equal(isRestoreNeeded(session, markerOptions), false, "Marker blocks automatic restore on re-init");
+
+  // Automatic check on re-init with older timestamp -> blocked!
+  const olderSession = { ...session, timestamp: sessionTimestamp - 5000 };
+  assert.equal(isRestoreNeeded(olderSession, markerOptions), false, "Marker blocks older session restore");
+
+  // Automatic check with newer session timestamp -> allowed!
+  const newerSession = { ...session, timestamp: sessionTimestamp + 5000 };
+  assert.equal(isRestoreNeeded(newerSession, markerOptions), true, "Newer session timestamp is allowed");
+
+  // Manual restore (force: true) -> NEVER blocked by marker!
+  assert.equal(isRestoreNeeded(session, { ...markerOptions, force: true }), true, "Manual restore (force: true) is not blocked");
+
+  // Verify applySessionRestore respects marker vs manual force
+  let createdCount = 0;
+  const mockRun = (cmd) => {
+    if (cmd === "space.new") createdCount++;
+  };
+  const env = {
+    run: mockRun,
+    spaces: () => [],
+    panes: () => [],
+    terminals: () => [],
+    agents: () => [],
+    markerPath: markerFile,
+  };
+
+  // Automatic restore call with marker present -> skipped
+  const autoResult = await applySessionRestore(session, env);
+  assert.equal(autoResult.skipped, true);
+  assert.equal(autoResult.spacesRestored, 0);
+  assert.equal(createdCount, 0);
+
+  // Manual restore call with force: true -> proceeds
+  const manualResult = await applySessionRestore(session, { ...env, force: true });
+  assert.equal(manualResult.success, true);
+  assert.equal(manualResult.spacesRestored, 1);
+  assert.equal(createdCount, 1);
+});
+

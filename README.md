@@ -1,15 +1,6 @@
-# herdr-session-restore
+# Session Restore Mod
 
-Self-contained community mod for the Herdr desktop application (`herdr-app`, verified on
-0.1.18) that persists active working state across application restarts and restores
-workspaces, tabs, terminal panes, and running agent sessions.
-
-```sh
-git clone https://github.com/hungnguyen1503/herdr-session-restore.git
-cp -R herdr-session-restore ~/.config/herdr-app/mods/session-restore   # or the PowerShell equivalent below
-```
-
-See [Deployment and Activation Guide](#deployment-and-activation-guide).
+Self-contained community mod for the Herdr desktop application that persists active working state across application restarts and restores workspaces, tabs, terminal panes, and running agent sessions.
 
 ## Overview
 
@@ -19,11 +10,17 @@ The desktop application (`herdr-app`) natively persists only UI geometry in `win
 
 ## Features
 
-- **Automated Interval Snapshots**: Captures live spaces, tabs, terminal working directories (`cwd`), command arguments (`argv`), active agents (`omp`), `agent_session` JSONL paths, and task prompt labels every 30 seconds via `cx.timer.every`.
-- **Agent Session Resumption**: Persists `agent: "omp"` and `agent_session: { source: "herdr:omp", agent: "omp", kind: "path", value: "<path>.jsonl" }`. On restore, synthesizes `["omp", "--resume", sessionPath]` to bring chief and worker agents directly back into their conversation context.
+- **Automated Interval Snapshots**: Captures live spaces, tabs, terminal working directories (`cwd`), command arguments (`argv`), active agents (`omp`, `antigravity`), `agent_session` JSONL paths, and task prompt labels every 30 seconds via `cx.timer.every`.
+- **On-Disk Agent Session Discovery**: Because `herdr-app 0.1.18` does not expose an `agent_session` path in its public API (`PaneInfo` / `terminals()`), `session-restore` discovers active OMP sessions directly from `~/.omp/agent/sessions/<slug>`. It matches normalized `cwd` on line 2, disambiguates candidate sessions using cleaned line 1 titles (stripping Nerd Font icon glyphs and `π > ` prompts), breaks ties with the newest timestamp, bounds disk I/O with a 20-file cap and 4KB partial reads, and caches discovered paths with a 60-second TTL.
+- **Agent Session Resumption**: Persists `agent: "omp"` and `agent_session: { source: "herdr:omp", agent: "omp", kind: "path", value: "<path>.jsonl" }`. On restore, synthesizes `["omp", "--restore", sessionPath]` (verified via `omp --help` to resume and continue interrupted turns). If an agent is `antigravity`, it launches plain `["agy"]` without inventing non-existent on-disk session paths.
 - **Touched-Pane Protection**: Inspects the initial workspace on launch. If the user or agent has already touched the terminal (`turn > 0`, running non-shell foreground application, scrollback buffer, or extra spaces), the initial workspace is preserved untouched and restored sessions are opened beside it.
 - **Untouched Dummy Space Cleanup**: When the app starts with an idle untouched shell (`nu`), the mod launches the agent-configured workspace via `space.new { argv }` and cleanly closes the dummy initial space via `space.close { id, confirmed: true }`.
 - **Snapshot Reconciliation Against Shutdown Rewrites**: When the desktop app or host closes, agent processes terminate before the host writes `session.json`, stripping `agent_session` and downgrading labels to `"nu"`. On startup, `loadSession()` scans both desktop and legacy `%APPDATA%/herdr/session-snapshots/` directories for the latest snapshot and heals missing agent sessions and task labels.
+- **Idempotency & Workspace Deduplication**:
+  - **Live Space Key Matching**: Every workspace and live space is keyed by the stable 4-tuple `${name}::${identityCwd}::${paneCwd}::${agentKind}`. Before creating new spaces during restoration, `liveSpaceKeys` are gathered from `spaces()`; any saved workspace whose key already exists live is skipped.
+  - **Persistent Restore Marker**: Tracks the applied session timestamp via shared memory store (`session-restore:marker`) and on disk (`${appHome()}/session-restore-marker.json`). If `appliedTimestamp >= session.timestamp`, automatic startup restore is safely skipped, preventing duplicate space explosion on layout reloads. Manual restoration (`session-restore.restore`) forces execution through key-based dedupe.
+  - **Pollution Healing on Capture**: `captureSession` and `saveSession` deduplicate workspaces by key, immediately collapsing duplicate spaces down to single unique entries.
+  - **Bounded Restoration**: Never creates more spaces than the saved session contains; individual `space.new` failures are logged and skipped rather than retried.
 - **Resilient Windows Shutdown Lifecycle Hooks**: Flushes working state synchronously and asynchronously across multiple triggers:
   - Document `visibilitychange` (`visibilityState === "hidden"`)
   - Window `pagehide` and `beforeunload`
@@ -56,7 +53,7 @@ Stored state conforms to Schema Version 3 with agent metadata:
               "label": "PROMPT: Slim Bunny worker dispatch prompts",
               "argv": [
                 "omp",
-                "--resume",
+                "--restore",
                 "C:/Users/a5134005/.omp/agent/sessions/-hungquangnguyen-FSP-bunny-chief-of-staff/2026-11-30T01-28-32-345Z_01a22a11-6359-77d0-a9d1-bb2c06d6e966.jsonl"
               ],
               "terminal": "t69",
@@ -106,8 +103,8 @@ The mod leverages `herdr.d.ts` and `gpui-kit.d.ts` exclusively. The following bo
 | **Initial Space Alignment** | Full replacement | Reuses or amends initial space | The default empty workspace created by `herdr-app` on launch is renamed and reused if untouched with idle shell; if an agent needs to be relaunched, a new space with `argv` is spawned and the dummy empty initial space is closed via `space.close`. If the user already interacted with the space, it is kept untouched. |
 | **In-Place Shell Argv Injection** | Direct PTY process spawn | Terminal allocation | **Gap**: `herdr-app` does not expose an API to inject a new `argv` command into an already running shell process in an existing pane. Relaunching agents into the primary workspace requires spawning via `space.new { argv }` and retiring the initial empty placeholder space. |
 | **Terminal Working Directory (`cwd`)** | Direct PTY spawn | `folder` prop in `space.new` / `tab.new` / `terminal.open` | Fully supported. New terminals start in the persisted `cwd`. |
-| **Terminal Launch Command (`argv`) & Agent Relaunch** | Shell argv spawn | `argv` prop in `space.new` / `tab.new` / `terminal.open` | Fully supported. Persisted `agent_session` translates to `["omp", "--resume", sessionPath]`, restarting chief and worker agent sessions seamlessly. |
-| **Running Process Memory / Heap State** | Process tree restart | Process execution | **Gap**: Active in-memory process heaps (e.g. paused Python REPL, uncommitted vim buffers) cannot be checkpointed via the mod API without OS-level CRIU. Agents persist state through their session JSONL files and resume cleanly via `--resume`. |
+| **Terminal Launch Command (`argv`) & Agent Relaunch** | Shell argv spawn | `argv` prop in `space.new` / `tab.new` / `terminal.open` | Fully supported. While `herdr-app 0.1.18` exposes no `agent_session` in its public API, `session-restore` discovers active sessions from disk (`~/.omp/agent/sessions/<slug>`), matching normalized `cwd` and cleaned titles, and synthesizes `["omp", "--restore", sessionPath]` to continue interrupted turns. For Antigravity (`agy`), plain `["agy"]` is launched. |
+| **Running Process Memory / Heap State** | Process tree restart | Process execution | **Gap**: Active in-memory process heaps (e.g. paused Python REPL, uncommitted vim buffers) cannot be checkpointed via the mod API without OS-level CRIU. Agents persist state through their session JSONL files and resume cleanly via `--restore`. |
 | **PTY History Scrollback** | Attached daemon buffer | GPUI Ghostty terminal engine | **Gap**: Scrollback output history cannot be injected into newly allocated PTY sessions. |
 | **Arbitrary Complex Grid Layouts** | Layout node tree | `pane.split { direction }`, `terminal.open { place }` | **Gap**: Complex arbitrary split DAGs are restored via directional split sequences (`right` and `down`). |
 | **Custom Mod Panes** | Native widget | `tab.new { mod }` | Mod instances are reopened; internal mod properties rely on the target mod's own `setShared` / `localStorage` persistence. |
@@ -115,7 +112,7 @@ The mod leverages `herdr.d.ts` and `gpui-kit.d.ts` exclusively. The following bo
 ## Mod File Layout
 
 ```
-.
+mods/session-restore/
 ├── mod.json        # Mod metadata, command palette bindings, overlay dialog spec
 ├── package.json    # ES module package descriptor for Node test runner
 ├── main.js         # SessionRestore View class, init, close, and render hooks
@@ -149,30 +146,29 @@ All commands called by `session-restore` have been verified directly against `~/
 
 Following repository rules (`AGENTS.md`), this repository never modifies `~/.config/herdr-app` directly and never executes automated third-party installers. Deployment is an intentional decision made by the engineer.
 
+### Live-App Activation State
+
+- **Deployed Path**: `C:/Users/a5134005/.config/herdr-app/mods/session-restore` (`herdr-app check` passed)
+- **Layout Block ID**: `session-restore` (pinned to `work.children` in `layouts/Customized.json` as a 0-px headless sink block, after `auto-tile`, `dpi-zoom`, and `customize-title`)
+- **Command Palette Commands**:
+  - `Session Restore: Restore Previous Session` (`session-restore.restore`)
+  - `Session Restore: Save Current Session` (`session-restore.save`)
+  - `Session Restore: Status & Controls` (`mod.open` with `{ "name": "session-restore" }`)
+
+> [!WARNING]
+> **Urgent Redeployment Notice**: Any previously deployed copy located in `~/.config/herdr-app/mods/session-restore` (or `C:/Users/a5134005/.config/herdr-app/mods/session-restore`) MUST be updated/re-copied immediately after this fix. Prior versions lacked the restore marker and live key deduplication, allowing layout reloads (such as the 2-minute Layout Guard rewrite) to repeatedly trigger `restoreSession()` and cause exponential workspace duplication runaway. The mod is NOT safe to run until this fix and the idempotency marker exist.
+
 ### 1. Manual Installation Recipe
 
 #### Step 1.1: Deploy Mod Files
 Copy the mod directory into the client mod directory:
-- **Source**: this repository root (`hungnguyen1503/herdr-session-restore`)
-- **Exact Destination Target**: `<config home>/mods/session-restore`, which is
-  `C:/Users/<you>/.config/herdr-app/mods/session-restore` on Windows and
-  `~/.config/herdr-app/mods/session-restore` on Linux/macOS.
+- **Source**: `mods/session-restore`
+- **Exact Destination Target**: `C:/Users/a5134005/.config/herdr-app/mods/session-restore`
 
 ```powershell
-# Windows, from a clone of this repo
-git clone https://github.com/hungnguyen1503/herdr-session-restore.git
-Copy-Item -Path ".\herdr-session-restore" -Destination "C:\Users\$env:USERNAME\.config\herdr-app\mods\session-restore" -Recurse -Force
+# Copy mod directory into config home
+Copy-Item -Path ".\mods\session-restore" -Destination "C:\Users\a5134005\.config\herdr-app\mods\session-restore" -Recurse -Force
 ```
-
-```sh
-# Linux / macOS
-git clone https://github.com/hungnguyen1503/herdr-session-restore.git
-cp -R herdr-session-restore ~/.config/herdr-app/mods/session-restore
-```
-
-Only `mod.json`, `main.js`, `model.js`, `restore.js`, `storage.js`, `index.js`, and the
-generated `gpui-kit.d.ts` / `jsconfig.json` (intellisense only) are needed at runtime;
-`tests/` and `package.json` are harmless but unused by the host.
 
 #### Step 1.2: Register Headless Block in `Customized.json`
 `session-restore` declares `"place": "none"` in its `mod.json`. In `herdr-app`, mods declaring `"place": "none"` are only loaded and instantiated when an explicit block in the layout tree names them.
@@ -245,7 +241,7 @@ Execute this end-to-end acceptance test to verify full persistence and agent res
    - Inspect `%APPDATA%/herdr/session.json` and `%APPDATA%/herdr/session-snapshots/` to confirm that:
      - Version is `3`.
      - Each workspace pane contains `agent: "omp"`, `agent_session: { source: "herdr:omp", agent: "omp", kind: "path", value: "<path>.jsonl" }`.
-     - `argv` contains `["omp", "--resume", "<path>.jsonl"]`.
+     - `argv` contains `["omp", "--restore", "<path>.jsonl"]`.
 3. **Shutdown and Power-On Simulation**:
    - Close `herdr-app` or perform a full Windows PC restart / shutdown + power-on.
    - Notice that upon shutdown, the host client overwrites `%APPDATA%/herdr/session.json` with bare shell entries (`nu`).
@@ -254,8 +250,8 @@ Execute this end-to-end acceptance test to verify full persistence and agent res
    - `session-restore` initializes in the layout block, invokes `loadSession()`, and heals the stripped `session.json` from the latest snapshot in `session-snapshots/`.
    - `restoreSession()` runs automatically on startup.
 5. **Concrete Expected End State**:
-   - **Chief Workspace**: Restored with its custom name (`bunny-chief-of-staff`), identity folder (`C:/Users/a5134005/hungquangnguyen/FSP/bunny-chief-of-staff`), and the chief OMP agent is relaunched via `["omp", "--resume", sessionPath]`, resuming its task context.
-   - **Worker Workspace**: Restored in its own workspace with working directory, tab name, and worker OMP agent resumed via `["omp", "--resume", workerSessionPath]`.
+   - **Chief Workspace**: Restored with its custom name (`bunny-chief-of-staff`), identity folder (`C:/Users/a5134005/hungquangnguyen/FSP/bunny-chief-of-staff`), and the chief OMP agent is relaunched via `["omp", "--restore", sessionPath]`, resuming its task context.
+   - **Worker Workspace**: Restored in its own workspace with working directory, tab name, and worker OMP agent resumed via `["omp", "--restore", workerSessionPath]`.
    - **No Dummy Shell Leaks**: The initial untouched idle shell space (`nu`) is retired via `space.close { id, confirmed: true }`.
    - **Non-Clobbering Protection**: If the user touched the initial shell before restore executed, that initial shell is preserved untouched and restored sessions open in adjacent spaces.
 
@@ -274,15 +270,11 @@ Execute this end-to-end acceptance test to verify full persistence and agent res
 
 Verify mod syntax and host contract:
 
-Run the host contract check from the parent of the mod directory, so the module path
-matches the copy target's folder name:
-
 ```powershell
-# from ~/.config/herdr-app, after deploying to mods/session-restore
 herdr-app check mods\session-restore
 ```
 
-Unit tests and the round-trip harness run from this repository root alone:
+Run unit tests and round-trip harness:
 
 ```powershell
 node --test tests/session-restore.test.mjs
