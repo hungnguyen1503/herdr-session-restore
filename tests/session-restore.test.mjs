@@ -1576,3 +1576,110 @@ test("a legacy saved workspace whose tab custom_name holds a captured OMP title 
     assert.equal(session.workspaces[0].tabs[0].custom_name, null, "Unnamed tabs must not persist titles");
   });
 });
+
+test("saved and live keys match when only the agent kind differs (antigravity vs idle bash)", () => {
+  const folder = "/home/rvcadmin";
+  const saved = {
+    custom_name: null,
+    identity_cwd: folder,
+    machine: "rvc-coder",
+    tabs: [{ id: "t1", custom_name: null, panes: { "1": { cwd: folder, label: "rvcadmin", agent: "antigravity" } } }],
+  };
+  const live = {
+    name: "rvcadmin",
+    named: false,
+    folder,
+    machine: "rvc-coder",
+    tabs: [{ id: "t1", name: "rvcadmin", named: false }],
+  };
+  const context = {
+    panes: [{ pane: "1", tab: "t1", cwd: folder, terminal: "term-1" }],
+    terminals: [{ address: "term-1", foreground: { name: "bash" } }],
+    agents: [],
+  };
+  assert.equal(getWorkspaceKey(saved), getWorkspaceKey(live, context));
+});
+
+test("saved and live keys match when the first pane cwd drifted but the folder held", () => {
+  const folder = "C:/Users/a5134005/hungquangnguyen/work/herdr-bunny-custom";
+  const drifted = "C:/Users/a5134005/hungquangnguyen/FSP/bunny-chief-of-staff";
+  const saved = {
+    custom_name: null,
+    identity_cwd: folder,
+    machine: null,
+    tabs: [{ id: "t1", custom_name: null, panes: { "1": { cwd: folder, label: "SESS: x", agent: "omp" } } }],
+  };
+  const live = {
+    name: "herdr-bunny-custom",
+    named: false,
+    folder,
+    machine: null,
+    tabs: [{ id: "t1", name: "1", named: false }],
+  };
+  const context = {
+    panes: [{ pane: "1", tab: "t1", cwd: drifted, terminal: "term-1" }],
+    terminals: [{ address: "term-1", foreground: { name: "omp.exe" } }],
+    agents: [],
+  };
+  assert.equal(getWorkspaceKey(saved), getWorkspaceKey(live, context));
+});
+
+test("saved and live keys match when live detectAgent yields an absolute nu.exe path", () => {
+  const folder = "C:/Users/a5134005/hungquangnguyen/FSP/fsp-rx-ra-test";
+  const saved = {
+    custom_name: null,
+    identity_cwd: folder,
+    machine: null,
+    tabs: [{ id: "t1", custom_name: null, panes: { "1": { cwd: folder, label: "Git", agent: "" } } }],
+  };
+  const live = {
+    name: "fsp-rx-ra-test",
+    named: false,
+    folder,
+    machine: null,
+    tabs: [{ id: "t1", name: "fsp-rx-ra-test", named: false }],
+  };
+  const context = {
+    panes: [{ pane: "1", tab: "t1", cwd: folder, terminal: "term-1" }],
+    terminals: [{
+      address: "term-1",
+      foreground: { name: "C:\\Users\\a5134005\\AppData\\Local\\Programs\\nu\\bin\\nu.exe" },
+    }],
+    agents: [],
+  };
+  assert.equal(getWorkspaceKey(saved), getWorkspaceKey(live, context));
+});
+
+test("two unnamed spaces at the same folder+machine with different agents collapse to one", () => {
+  const folder = "C:/Users/testuser/repo";
+  const mk = (agent) => ({
+    custom_name: null,
+    identity_cwd: folder,
+    machine: null,
+    tabs: [{ id: "t", custom_name: null, panes: { "1": { cwd: folder, label: "term", agent } } }],
+  });
+  assert.equal(dedupeWorkspaces([mk("omp"), mk("agy"), mk("nu")]).length, 1, "folder+machine is the identity");
+});
+
+test("named spaces at the same folder+machine with different custom_name stay two", () => {
+  const folder = "C:/Users/testuser/repo";
+  const mk = (name) => ({
+    custom_name: name,
+    identity_cwd: folder,
+    machine: null,
+    tabs: [{ id: "t", custom_name: null, panes: { "1": { cwd: folder, label: "term", agent: "omp" } } }],
+  });
+  assert.equal(dedupeWorkspaces([mk("one"), mk("two")]).length, 2);
+});
+
+test("plain duplicate spaces at the same folder+machine still dedupe to one", () => {
+  const folder = "C:/Users/hungnguyen";
+  const mk = (id) => ({
+    id,
+    custom_name: null,
+    identity_cwd: folder,
+    machine: null,
+    tabs: [{ id: `t-${id}`, custom_name: null, panes: { "1": { cwd: folder, label: "nu.exe", agent: "" } } }],
+  });
+  assert.equal(dedupeWorkspaces([mk("s1"), mk("s2"), mk("s3")]).length, 1);
+});

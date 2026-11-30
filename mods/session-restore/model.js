@@ -662,7 +662,15 @@ export function resolveEffectiveLabel(pane, terminal, agentEntry) {
 }
 
 /**
- * Resolves a stable name key for a live SpaceInfo or saved Workspace object.
+ * Resolves the name slot of the workspace identity key: non-empty ONLY for
+ * explicitly renamed spaces (live SpaceInfo.custom_name/named, or saved
+ * workspace custom_name captured from a renamed space).
+ *
+ * Tab-level custom_name is deliberately not consulted: builds before this
+ * fix persisted the pane's volatile OMP title into saved tabs' custom_name
+ * while live TabInfo exposes no such field, and trusting it re-opened the
+ * duplicate-space vector (a hot-reload restore created 4 duplicate spaces
+ * from a title-polluted session.json).
  *
  * @param {any} item
  * @returns {string}
@@ -678,60 +686,33 @@ export function resolveWorkspaceNameKey(item) {
   if (item.named && item.name && typeof item.name === "string") {
     return cleanTitle(item.name).toLowerCase();
   }
-  const firstTab = Array.isArray(item.tabs) ? item.tabs[0] : null;
-
-  // Everything below is UNNAMED at the space level. A tab-level custom_name
-  // is deliberately NOT consulted: builds before this fix persisted the
-  // pane's volatile title into saved tabs' custom_name, and live TabInfo
-  // exposes no such field, so trusting it re-opened the duplicate-space
-  // vector (observed live: a hot-reload restore created 4 duplicate spaces
-  // from a session.json whose saved tab custom_name was an OMP title).
-  // Only after a clean capture does saved custom_name mean "user renamed",
-  // and even then the space folder already disambiguates the key.
-  const folder = item.identity_cwd || item.folder || "";
-  if (folder) {
-    return "";
-  }
-
-  // Folder empty: fall back to the basename of where the terminals actually
-  // are (the pane cwd), which is the auto-derived folder name.
-  const primaryPane = firstTab?.panes
-    ? (Array.isArray(firstTab.panes)
-        ? firstTab.panes[0]
-        : (firstTab.panes["1"] || Object.values(firstTab.panes)[0]))
-    : null;
-  const paneCwd = primaryPane?.cwd;
-  if (paneCwd) {
-    const norm = normalizePath(paneCwd).replace(/\/+$/, "");
-    const base = path.basename(norm);
-    if (base) {
-      return cleanTitle(base).toLowerCase();
-    }
-  }
-
-  // Both folder and basename empty: last resort, the tab title or pane
-  // label, so degenerate spaces still get some distinguishing handle.
-  const volatileName =
-    (firstTab?.name && typeof firstTab.name === "string" && !isIdleShell(firstTab.name) && firstTab.name !== "terminal"
-      ? firstTab.name
-      : null) ||
-    (primaryPane?.label && typeof primaryPane.label === "string" && !isIdleShell(primaryPane.label) && primaryPane.label !== "terminal"
-      ? primaryPane.label
-      : null);
-  if (volatileName) {
-    return cleanTitle(volatileName).toLowerCase();
-  }
 
   return "";
 }
 
 /**
- * Builds a stable idempotency key for a saved workspace or live space.
- * Key format: `${name}::${machine}::${identityCwd}::${paneCwd}::${agentKind}`
- * The name slot is non-empty only for explicitly renamed spaces/tabs (or
- * degenerate folder-less fallbacks); unnamed spaces are identified by
- * machine + normalized folder so volatile tab titles cannot break the
- * saved-vs-live match.
+ * Builds the stable idempotency key for a saved workspace or live space.
+ *
+ * Key: `${name}::${machine}::${identityCwd}` — a space's identity is its
+ * space, not whichever program its first terminal happens to run and not
+ * wherever that terminal cd'd. Measured live mismatches that the old
+ * paneCwd/agentKind slots produced even after the title fix:
+ *   - saved agent "antigravity" vs live "bash" (agy had not been started in
+ *     the restored space yet — the agent only appears once agy runs);
+ *   - saved agent "" vs live detectAgent returning the absolute nu.exe path;
+ *   - paneCwd drifting after a terminal cd while the space folder held.
+ * Agent kind and pane cwd are therefore dropped from the key entirely.
+ *
+ * Degenerate fallback chain for the identity slot, in order:
+ *   1. normalized identity_cwd || folder;
+ *   2. if empty: normalized cwd of the first pane (saved tab panes, or the
+ *      live pane/terminal looked up via context);
+ *   3. if still empty: a volatile tab title or pane label, as a last-resort
+ *      handle so folder-less spaces do not all collapse together.
+ *
+ * Accepted consequence: two DIFFERENT unnamed spaces at the exact same
+ * folder on the same machine collapse into one on capture. folder+machine
+ * is the identity, this is intended (documented in README).
  *
  * @param {any} item - Saved workspace or live SpaceInfo
  * @param {object} [context] - Context with live panes, terminals, agentsList
@@ -741,55 +722,57 @@ export function getWorkspaceKey(item, context = {}) {
   if (!item || typeof item !== "object") return "";
 
   const name = resolveWorkspaceNameKey(item);
-  const rawIdentityCwd = item.identity_cwd || item.folder || "";
-  let identityCwd = normalizePath(rawIdentityCwd).toLowerCase().replace(/\/+$/, "");
   const rawMachine = item.machine;
   const machine =
     rawMachine === null || rawMachine === undefined || rawMachine === ""
       ? ""
       : String(rawMachine).toLowerCase().trim();
 
-  let paneCwd = identityCwd;
-  let agentKind = "";
+  const rawIdentityCwd = item.identity_cwd || item.folder || "";
+  let identityCwd = normalizePath(rawIdentityCwd).toLowerCase().replace(/\/+$/, "");
 
   const firstTab = Array.isArray(item.tabs) ? item.tabs[0] : null;
 
-  // Case A: item is a saved workspace (panes is an object or array on tab)
-  if (firstTab?.panes && typeof firstTab.panes === "object") {
-    const pane1 = Array.isArray(firstTab.panes)
-      ? firstTab.panes[0]
-      : (firstTab.panes["1"] || Object.values(firstTab.panes)[0]);
-    if (pane1?.cwd) {
-      paneCwd = normalizePath(pane1.cwd).toLowerCase().replace(/\/+$/, "");
+  // Step 2 of the degenerate chain: first pane cwd (saved record or live context).
+  if (!identityCwd && firstTab) {
+    if (firstTab.panes && typeof firstTab.panes === "object") {
+      const pane1 = Array.isArray(firstTab.panes)
+        ? firstTab.panes[0]
+        : (firstTab.panes["1"] || Object.values(firstTab.panes)[0]);
+      if (pane1?.cwd) {
+        identityCwd = normalizePath(pane1.cwd).toLowerCase().replace(/\/+$/, "");
+      }
+    } else if (context.panes || context.terminals) {
+      const panesList = Array.isArray(context.panes) ? context.panes : [];
+      const termList = Array.isArray(context.terminals) ? context.terminals : [];
+      const p = panesList.find((pane) => pane.tab === firstTab.id);
+      const term = p?.terminal ? termList.find((t) => t.address === p.terminal) : null;
+      if (p?.cwd || term?.cwd) {
+        identityCwd = normalizePath(p?.cwd || term?.cwd).toLowerCase().replace(/\/+$/, "");
+      }
     }
-    agentKind = pane1?.agent || pane1?.app || pane1?.program?.name || "";
-  } else if (firstTab && (context.panes || context.terminals || context.agents)) {
-    // Case B: item is a live space, panes/terminals/agents provided in context
-    const panesList = Array.isArray(context.panes) ? context.panes : [];
-    const termList = Array.isArray(context.terminals) ? context.terminals : [];
-    const agentList = Array.isArray(context.agents) ? context.agents : [];
+  }
 
-    const p = panesList.find((pane) => pane.tab === firstTab.id);
-    const term = p?.terminal ? termList.find((t) => t.address === p.terminal) : null;
-    const ag = p?.terminal ? agentList.find((a) => a.address === p.terminal) : null;
-
-    if (p?.cwd || term?.cwd) {
-      paneCwd = normalizePath(p?.cwd || term?.cwd).toLowerCase().replace(/\/+$/, "");
+  // Step 3 of the degenerate chain: volatile title handle, folder-less only.
+  if (!identityCwd && firstTab) {
+    const pane1 = firstTab.panes && typeof firstTab.panes === "object"
+      ? (Array.isArray(firstTab.panes)
+          ? firstTab.panes[0]
+          : (firstTab.panes["1"] || Object.values(firstTab.panes)[0]))
+      : null;
+    const volatileName =
+      (firstTab.name && typeof firstTab.name === "string" && !isIdleShell(firstTab.name) && firstTab.name !== "terminal"
+        ? firstTab.name
+        : null) ||
+      (pane1?.label && typeof pane1.label === "string" && !isIdleShell(pane1.label) && pane1.label !== "terminal"
+        ? pane1.label
+        : null);
+    if (volatileName) {
+      identityCwd = cleanTitle(volatileName).toLowerCase();
     }
-    agentKind = detectAgent(p, term, ag) || p?.agent || p?.app || term?.agent || "";
   }
 
-  const cleanAgent = String(agentKind || "").toLowerCase().trim();
-  const safeAgent = cleanAgent === "null" || cleanAgent === "undefined" ? "" : cleanAgent;
-
-  if (!identityCwd && paneCwd) {
-    identityCwd = paneCwd;
-  }
-  if (!paneCwd && identityCwd) {
-    paneCwd = identityCwd;
-  }
-
-  return [name, machine, identityCwd, paneCwd, safeAgent].join("::");
+  return [name, machine, identityCwd].join("::");
 }
 
 /**
