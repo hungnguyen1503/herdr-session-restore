@@ -1,7 +1,75 @@
 // Session state data model adhering to schema version 3 reference.
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import * as fs from "fs/promises";
+import os from "os";
+import path from "path";
+
+/**
+ * Cross-runtime existence check. The herdr host's fs/promises exposes `exists`;
+ * Node < 22.4 does not, so fall back to `stat`.
+ *
+ * @param {string} target
+ * @returns {Promise<boolean>}
+ */
+async function pathExists(target) {
+  if (!target) return false;
+  if (typeof fs.exists === "function") {
+    try {
+      return Boolean(await fs.exists(target));
+    } catch {
+      return false;
+    }
+  }
+  if (typeof fs.stat === "function") {
+    try {
+      await fs.stat(target);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * mtime in ms for a file: null when the runtime provides no stat API (herdr
+ * host), -1 when the file is unreadable and must be skipped.
+ *
+ * @param {string} target
+ * @returns {Promise<number|null>}
+ */
+async function fileMtimeMs(target) {
+  if (typeof fs.stat !== "function") return null;
+  try {
+    const st = await fs.stat(target);
+    return typeof st?.mtimeMs === "number" ? st.mtimeMs : null;
+  } catch {
+    return -1;
+  }
+}
+
+/**
+ * Reads the first `chunkSize` bytes of a session file. Uses a file-handle
+ * partial read when the runtime provides `open` (Node); otherwise reads the
+ * file as UTF-8 text and slices the header.
+ *
+ * @param {string} target
+ * @param {number} chunkSize
+ * @returns {Promise<string|Uint8Array>}
+ */
+async function readSessionHead(target, chunkSize) {
+  if (typeof fs.open === "function" && typeof Buffer === "function") {
+    const fh = await fs.open(target, "r");
+    try {
+      const buffer = Buffer.alloc(chunkSize);
+      const { bytesRead } = await fh.read(buffer, 0, chunkSize, 0);
+      return buffer.subarray(0, bytesRead);
+    } finally {
+      await fh.close();
+    }
+  }
+  const raw = await fs.readFile(target, "utf8");
+  return typeof raw === "string" ? raw.slice(0, chunkSize) : raw;
+}
 
 /**
  * Shell executables considered bare/idle shells.
@@ -261,9 +329,9 @@ export function clearSessionDiscoveryCache() {
  *
  * @param {{ cwd: string, title?: string, custom_name?: string, label?: string, name?: string }} target
  * @param {object} [options]
- * @returns {string|null}
+ * @returns {Promise<string|null>}
  */
-export function discoverOmpSession(target, options = {}) {
+export async function discoverOmpSession(target, options = {}) {
   if (!target || !target.cwd) return null;
 
   const targetCwd = target.cwd;
@@ -281,15 +349,17 @@ export function discoverOmpSession(target, options = {}) {
   let userHome = options.homeDir;
   if (!userHome) {
     try {
-      userHome = os.homedir();
+      if (typeof os.homedir === "function") {
+        userHome = os.homedir();
+      }
     } catch {}
   }
-  if (!userHome && typeof process !== "undefined") {
+  if (!userHome && typeof process !== "undefined" && process.env) {
     userHome = process.env.USERPROFILE || process.env.HOME;
   }
 
-  const baseSessionsDir = options.sessionsDir || `${normalizePath(userHome)}/.omp/agent/sessions`;
-  if (!fs.existsSync(baseSessionsDir)) {
+  const baseSessionsDir = options.sessionsDir || (userHome ? `${normalizePath(userHome)}/.omp/agent/sessions` : "");
+  if (!baseSessionsDir || !(await pathExists(baseSessionsDir))) {
     DISCOVERY_CACHE.set(cacheKey, { path: null, timestamp: now });
     return null;
   }
@@ -303,7 +373,7 @@ export function discoverOmpSession(target, options = {}) {
   const slug = getOmpSessionSlug(targetCwd, userHome);
   if (slug) {
     const slugDir = path.join(baseSessionsDir, slug);
-    if (fs.existsSync(slugDir)) {
+    if (await pathExists(slugDir)) {
       candidateDirs.push(slugDir);
     }
   }
@@ -311,9 +381,9 @@ export function discoverOmpSession(target, options = {}) {
   let bestMatch = null;
   let readCount = 0;
 
-  const scanDir = (dirPath) => {
+  const scanDir = async (dirPath) => {
     try {
-      const entries = fs.readdirSync(dirPath);
+      const entries = await fs.readdir(dirPath);
       const jsonlFiles = entries.filter(f => f.endsWith(".jsonl"));
       jsonlFiles.sort((a, b) => b.localeCompare(a));
 
@@ -323,8 +393,9 @@ export function discoverOmpSession(target, options = {}) {
 
         const fullPath = path.join(dirPath, file);
         try {
-          const stat = fs.statSync(fullPath);
-          if (stat.mtimeMs < cutoffTime) {
+          const mtimeMs = await fileMtimeMs(fullPath);
+          if (mtimeMs === -1) continue;
+          if (mtimeMs !== null && mtimeMs < cutoffTime) {
             continue;
           }
 
@@ -334,16 +405,12 @@ export function discoverOmpSession(target, options = {}) {
             options.onInspectFile(fullPath, inspected);
           }
 
-          const fd = fs.openSync(fullPath, "r");
-          const buffer = Buffer.alloc(chunkSize);
-          const bytesRead = fs.readSync(fd, buffer, 0, chunkSize, 0);
-          fs.closeSync(fd);
-
-          const header = parseOmpSessionHeader(buffer.subarray(0, bytesRead));
+          const head = await readSessionHead(fullPath, chunkSize);
+          const header = parseOmpSessionHeader(head);
           const match = scoreOmpSessionMatch(header, target);
 
           if (match.score > 0) {
-            const timestamp = match.timestamp || stat.mtimeMs;
+            const timestamp = match.timestamp || mtimeMs || 0;
             const candidate = {
               path: normalizePath(fullPath),
               score: match.score,
@@ -368,17 +435,17 @@ export function discoverOmpSession(target, options = {}) {
   };
 
   for (const dir of candidateDirs) {
-    scanDir(dir);
+    await scanDir(dir);
   }
 
   if (!bestMatch) {
     try {
-      const topEntries = fs.readdirSync(baseSessionsDir, { withFileTypes: true });
+      const topEntries = await fs.readdir(baseSessionsDir, { withFileTypes: true });
       for (const ent of topEntries) {
         if (ent.isDirectory()) {
           const subDir = path.join(baseSessionsDir, ent.name);
           if (!candidateDirs.includes(subDir)) {
-            scanDir(subDir);
+            await scanDir(subDir);
             if (bestMatch && bestMatch.score >= 150) {
               break;
             }
@@ -405,9 +472,9 @@ export function discoverOmpSession(target, options = {}) {
  * @param {any} agentEntry
  * @param {string|null} agentKind
  * @param {object} [options]
- * @returns {object|null}
+ * @returns {Promise<object|null>}
  */
-export function resolveAgentSession(pane, terminal, agentEntry, agentKind, options = {}) {
+export async function resolveAgentSession(pane, terminal, agentEntry, agentKind, options = {}) {
   if (pane?.agent_session && typeof pane.agent_session === "object") {
     return pane.agent_session;
   }
@@ -459,7 +526,7 @@ export function resolveAgentSession(pane, terminal, agentEntry, agentKind, optio
 
     if (cwd && options?.discover !== false) {
       try {
-        discoveredPath = discoverOmpSession({ cwd, title, custom_name, label, name }, options);
+        discoveredPath = await discoverOmpSession({ cwd, title, custom_name, label, name }, options);
       } catch {
         // Fallback gracefully
       }
@@ -713,9 +780,9 @@ export function dedupeWorkspaces(workspaces, context = {}) {
  * @param {any[]} terminals
  * @param {any} focused
  * @param {any[]} agentsList
- * @returns {object} Session data structure matching schema version 3
+ * @returns {Promise<object>} Session data structure matching schema version 3
  */
-export function captureSession(
+export async function captureSession(
   spaces = [],
   panes = [],
   terminals = [],
@@ -737,7 +804,9 @@ export function captureSession(
 
   const activeSpaceIndex = Math.max(0, spaces.findIndex(s => s.active));
 
-  const workspaces = spaces.map((space, sIdx) => {
+  const workspaces = [];
+  for (let sIdx = 0; sIdx < spaces.length; sIdx++) {
+    const space = spaces[sIdx];
     const spaceId = space.id || `w${sIdx + 1}`;
     const tabsList = space.tabs || [];
     const activeTabIndex = Math.max(0, tabsList.findIndex(t => t.active));
@@ -746,7 +815,9 @@ export function captureSession(
     const publicTabNumbers = [];
     let nextPaneNum = 1;
 
-    const tabs = tabsList.map((tab, tIdx) => {
+    const tabs = [];
+    for (let tIdx = 0; tIdx < tabsList.length; tIdx++) {
+      const tab = tabsList[tIdx];
       publicTabNumbers.push(tIdx + 1);
       const tabPanes = panes.filter(p => p.tab === tab.id);
 
@@ -771,14 +842,15 @@ export function captureSession(
         publicPaneNumbers["1"] = 1;
         nextPaneNum = 2;
       } else {
-        tabPanes.forEach((p, pIdx) => {
+        for (let pIdx = 0; pIdx < tabPanes.length; pIdx++) {
+          const p = tabPanes[pIdx];
           const numStr = String(pIdx + 1);
           publicPaneNumbers[numStr] = pIdx + 1;
           const term = p.terminal ? terminalMap.get(p.terminal) : null;
           const agentEntry = p.terminal ? agentMap.get(p.terminal) : null;
 
           const agentKind = detectAgent(p, term, agentEntry);
-          const agentSession = resolveAgentSession(p, term, agentEntry, agentKind, options);
+          const agentSession = await resolveAgentSession(p, term, agentEntry, agentKind, options);
           const argv = resolveEffectiveArgv(p, term, agentKind, agentSession);
           const cwd = p.cwd || term?.cwd || space.folder || "";
           const label = resolveEffectiveLabel(p, term, agentEntry);
@@ -803,7 +875,7 @@ export function captureSession(
             focusedPaneNum = pIdx + 1;
           }
           nextPaneNum = Math.max(nextPaneNum, pIdx + 2);
-        });
+        }
       }
 
       const primaryPane = paneRecords["1"];
@@ -813,7 +885,7 @@ export function captureSession(
             ? primaryPane.label
             : null);
 
-      return {
+      tabs.push({
         id: tab.id,
         custom_name: customName,
         layout: { Pane: focusedPaneNum },
@@ -821,10 +893,10 @@ export function captureSession(
         zoomed: Boolean(tab.zoomed),
         focused: focusedPaneNum,
         root_pane: 1,
-      };
-    });
+      });
+    }
 
-    return {
+    workspaces.push({
       id: spaceId,
       custom_name: space.custom_name || (space.named ? space.name : null),
       identity_cwd: space.identity_cwd || space.folder || "",
@@ -836,8 +908,8 @@ export function captureSession(
       next_public_tab_number: tabsList.length + 1,
       tabs,
       active_tab: activeTabIndex,
-    };
-  });
+    });
+  }
 
   const dedupedWorkspaces = dedupeWorkspaces(workspaces);
   let activeIndex = 0;
@@ -1075,9 +1147,9 @@ export function getRestoreMarkerPath(baseDir) {
  * Gets the current restore marker from shared store, memory, or disk.
  *
  * @param {object} [options]
- * @returns {{ appliedTimestamp: number, sessionTimestamp: number, restoredAt: number, version: number }|null}
+ * @returns {Promise<{ appliedTimestamp: number, sessionTimestamp: number, restoredAt: number, version: number }|null>}
  */
-export function getRestoreMarker(options = {}) {
+export async function getRestoreMarker(options = {}) {
   // 1. Try shared store
   try {
     const getShared = typeof options.shared === "function" ? options.shared : (typeof shared === "function" ? shared : null);
@@ -1098,8 +1170,8 @@ export function getRestoreMarker(options = {}) {
   const markerPath = options.markerPath || getRestoreMarkerPath(options.appHomeDir);
   if (markerPath) {
     try {
-      if (typeof fs !== "undefined" && typeof fs.readFileSync === "function" && fs.existsSync(markerPath)) {
-        const raw = fs.readFileSync(markerPath, "utf8");
+      if (typeof fs.readFile === "function" && (await pathExists(markerPath))) {
+        const raw = await fs.readFile(markerPath, "utf8");
         const parsed = JSON.parse(raw);
         if (parsed && typeof parsed === "object") {
           inMemoryRestoreMarker = parsed;
@@ -1117,9 +1189,9 @@ export function getRestoreMarker(options = {}) {
  *
  * @param {number} sessionTimestamp
  * @param {object} [options]
- * @returns {object} The persisted marker
+ * @returns {Promise<object>} The persisted marker
  */
-export function setRestoreMarker(sessionTimestamp, options = {}) {
+export async function setRestoreMarker(sessionTimestamp, options = {}) {
   const ts = typeof sessionTimestamp === "number" ? sessionTimestamp : Number(sessionTimestamp) || Date.now();
   const marker = {
     appliedTimestamp: ts,
@@ -1146,12 +1218,12 @@ export function setRestoreMarker(sessionTimestamp, options = {}) {
   const markerPath = options.markerPath || getRestoreMarkerPath(options.appHomeDir);
   if (markerPath) {
     try {
-      if (typeof fs !== "undefined" && typeof fs.writeFileSync === "function") {
+      if (typeof fs.writeFile === "function") {
         const dir = path.dirname(markerPath);
-        if (!fs.existsSync(dir)) {
-          fs.mkdirSync(dir, { recursive: true });
+        if (typeof fs.mkdir === "function" && !(await pathExists(dir))) {
+          await fs.mkdir(dir, { recursive: true });
         }
-        fs.writeFileSync(markerPath, JSON.stringify(marker, null, 2), "utf8");
+        await fs.writeFile(markerPath, JSON.stringify(marker, null, 2));
       }
     } catch (err) {
       console.warn("session-restore: failed to persist restore marker", err);
@@ -1166,7 +1238,7 @@ export function setRestoreMarker(sessionTimestamp, options = {}) {
  *
  * @param {object} [options]
  */
-export function clearRestoreMarker(options = {}) {
+export async function clearRestoreMarker(options = {}) {
   inMemoryRestoreMarker = null;
   try {
     const putShared = typeof options.setShared === "function" ? options.setShared : (typeof setShared === "function" ? setShared : null);
@@ -1178,8 +1250,8 @@ export function clearRestoreMarker(options = {}) {
   const markerPath = options.markerPath || getRestoreMarkerPath(options.appHomeDir);
   if (markerPath) {
     try {
-      if (typeof fs !== "undefined" && typeof fs.existsSync === "function" && fs.existsSync(markerPath)) {
-        fs.unlinkSync(markerPath);
+      if (typeof fs.unlink === "function" && (await pathExists(markerPath))) {
+        await fs.unlink(markerPath);
       }
     } catch {}
   }
@@ -1191,9 +1263,9 @@ export function clearRestoreMarker(options = {}) {
  *
  * @param {object} session
  * @param {object} [options]
- * @returns {boolean}
+ * @returns {Promise<boolean>}
  */
-export function isRestoreNeeded(session, options = {}) {
+export async function isRestoreNeeded(session, options = {}) {
   if (!session || !Array.isArray(session.workspaces) || session.workspaces.length === 0) {
     return false;
   }
@@ -1201,7 +1273,7 @@ export function isRestoreNeeded(session, options = {}) {
     return true;
   }
   if (typeof session.timestamp === "number") {
-    const marker = getRestoreMarker(options);
+    const marker = await getRestoreMarker(options);
     if (
       marker &&
       typeof marker.appliedTimestamp === "number" &&
@@ -1226,7 +1298,7 @@ export async function applySessionRestore(session, options = {}) {
   }
 
   // Idempotency check 1: Restore marker check (skip automatic restore if already restored)
-  if (!options.force && !isRestoreNeeded(session, options)) {
+  if (!options.force && !(await isRestoreNeeded(session, options))) {
     return { success: true, spacesRestored: 0, tabsRestored: 0, skipped: true };
   }
 
@@ -1510,7 +1582,7 @@ export async function applySessionRestore(session, options = {}) {
 
     // Persist restore marker timestamp upon successful execution
     if (session.timestamp) {
-      setRestoreMarker(session.timestamp, options);
+      await setRestoreMarker(session.timestamp, options);
     }
 
     if (spacesRestored > 0) {

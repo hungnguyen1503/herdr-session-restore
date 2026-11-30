@@ -1,7 +1,5 @@
 // Storage layer for session persistence and snapshots.
 
-import fs from "node:fs";
-import path from "node:path";
 import { appHome, home, readTextFile, writeTextFile, exec, window, shared, setShared, checking } from "herdr";
 import { isValidSession, isIdleShell, dedupeWorkspaces } from "./model.js";
 

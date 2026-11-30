@@ -4,6 +4,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
   checking,
+  home,
   spaces,
   panes,
   terminals,
@@ -74,7 +75,7 @@ export class SessionRestore extends View {
 
             if (!this.restoredOnStartup) {
               this.restoredOnStartup = true;
-              if (!isRestoreNeeded(previous)) {
+              if (!(await isRestoreNeeded(previous))) {
                 this.status = "Session already restored";
                 cx.notify();
               } else {
@@ -82,7 +83,7 @@ export class SessionRestore extends View {
                 cx.notify();
                 await restoreSession(previous);
                 if (previous.timestamp) {
-                  setRestoreMarker(previous.timestamp);
+                  await setRestoreMarker(previous.timestamp);
                 }
                 this.status = "Previous session restored";
                 cx.notify();
@@ -154,12 +155,18 @@ export class SessionRestore extends View {
       const currentAgents = typeof agents === "function" ? agents() : [];
       const currentFocus = typeof focused === "function" ? focused() : null;
 
-      const session = captureSession(
+      let ompHomeDir = "";
+      try {
+        if (typeof home === "function") ompHomeDir = home();
+      } catch {}
+
+      const session = await captureSession(
         currentSpaces,
         currentPanes,
         currentTerminals,
         currentFocus,
         currentAgents,
+        { homeDir: ompHomeDir },
       );
 
       const writeSnapshot = isFinalShutdown || (this.tickCount % SNAPSHOT_FILE_TICKS === 0);
@@ -185,7 +192,7 @@ export class SessionRestore extends View {
       if (session) {
         await restoreSession(session, { force: true });
         if (session.timestamp) {
-          setRestoreMarker(session.timestamp, { force: true });
+          await setRestoreMarker(session.timestamp, { force: true });
         }
         this.status = "Restored from session.json";
       } else {
@@ -303,7 +310,7 @@ export class SessionRestore extends View {
                 if (session) {
                   await restoreSession(session, { force: true });
                   if (session.timestamp) {
-                    setRestoreMarker(session.timestamp, { force: true });
+                    await setRestoreMarker(session.timestamp, { force: true });
                   }
                   cx.notify();
                 }

@@ -95,7 +95,7 @@ test("detectAgent recognizes OMP across terminal, foreground, and pane records",
   );
 });
 
-test("resolveAgentSession extracts and synthesizes session JSONL paths", () => {
+test("resolveAgentSession extracts and synthesizes session JSONL paths", async () => {
   const existingSession = {
     source: "herdr:omp",
     agent: "omp",
@@ -105,7 +105,7 @@ test("resolveAgentSession extracts and synthesizes session JSONL paths", () => {
 
   // Pre-existing session object preserved
   assert.deepEqual(
-    resolveAgentSession({ agent_session: existingSession }, null, null, "omp"),
+    await resolveAgentSession({ agent_session: existingSession }, null, null, "omp"),
     existingSession,
   );
 
@@ -118,7 +118,7 @@ test("resolveAgentSession extracts and synthesizes session JSONL paths", () => {
     ],
   };
   assert.deepEqual(
-    resolveAgentSession(null, termWithArgv, null, "omp"),
+    await resolveAgentSession(null, termWithArgv, null, "omp"),
     {
       source: "herdr:omp",
       agent: "omp",
@@ -128,7 +128,7 @@ test("resolveAgentSession extracts and synthesizes session JSONL paths", () => {
   );
 
   // Fallback for OMP without path
-  assert.deepEqual(resolveAgentSession(null, null, null, "omp"), {
+  assert.deepEqual(await resolveAgentSession(null, null, null, "omp"), {
     source: "herdr:omp",
     agent: "omp",
     kind: "path",
@@ -201,7 +201,7 @@ test("resolveEffectiveLabel preserves agent prompts and titles", () => {
   );
 });
 
-test("captureSession serializes full Schema Version 3 state with agent records", () => {
+test("captureSession serializes full Schema Version 3 state with agent records", async () => {
   const sessionPath = "C:\\Users\\test\\.omp\\agent\\sessions\\2026-11-28.jsonl";
   const spaces = [
     {
@@ -247,7 +247,7 @@ test("captureSession serializes full Schema Version 3 state with agent records",
     },
   ];
 
-  const session = captureSession(spaces, panes, terminals, null, agentsList);
+  const session = await captureSession(spaces, panes, terminals, null, agentsList);
 
   assert.equal(isValidSession(session), true);
   assert.equal(session.version, 3);
@@ -601,7 +601,7 @@ test("cleanTitle and getOmpSessionSlug format sessions and titles correctly", ()
   );
 });
 
-test("discoverOmpSession performs exact-cwd match and ignores mismatched cwds", (t) => {
+test("discoverOmpSession performs exact-cwd match and ignores mismatched cwds", async (t) => {
   const tmpBase = path.join(process.cwd(), ".tmp", `test-omp-discovery-${Date.now()}`);
   fs.mkdirSync(tmpBase, { recursive: true });
   t.after(() => {
@@ -631,20 +631,20 @@ test("discoverOmpSession performs exact-cwd match and ignores mismatched cwds", 
     JSON.stringify({ type: "session", version: 3, id: "uuid-b", cwd: repoB, timestamp: "2026-11-30T02:00:00.000Z" }) + "\n";
   fs.writeFileSync(fileB, contentB, "utf8");
 
-  const discoveredA = discoverOmpSession(
+  const discoveredA = await discoverOmpSession(
     { cwd: repoA },
     { sessionsDir: tmpBase, homeDir, bypassCache: true },
   );
   assert.equal(normalizePath(discoveredA), normalizePath(fileA));
 
-  const discoveredB = discoverOmpSession(
+  const discoveredB = await discoverOmpSession(
     { cwd: repoB },
     { sessionsDir: tmpBase, homeDir, bypassCache: true },
   );
   assert.equal(normalizePath(discoveredB), normalizePath(fileB));
 });
 
-test("discoverOmpSession title disambiguation between two sessions in the same cwd", (t) => {
+test("discoverOmpSession title disambiguation between two sessions in the same cwd", async (t) => {
   const tmpBase = path.join(process.cwd(), ".tmp", `test-omp-title-${Date.now()}`);
   const slugDir = path.join(tmpBase, "-repo");
   fs.mkdirSync(slugDir, { recursive: true });
@@ -671,21 +671,21 @@ test("discoverOmpSession title disambiguation between two sessions in the same c
   fs.writeFileSync(file2, content2, "utf8");
 
   // Title matching session 1 selects session 1 even though session 2 is newer
-  const match1 = discoverOmpSession(
+  const match1 = await discoverOmpSession(
     { cwd: repo, title: "π > 󰆓 SESS: Fix herdr OMP session restore on Windows" },
     { sessionsDir: tmpBase, homeDir: "C:/Users/testuser", bypassCache: true },
   );
   assert.equal(normalizePath(match1), normalizePath(file1));
 
   // Title matching session 2 selects session 2
-  const match2 = discoverOmpSession(
+  const match2 = await discoverOmpSession(
     { cwd: repo, title: "Fix herdr theme loading lag" },
     { sessionsDir: tmpBase, homeDir: "C:/Users/testuser", bypassCache: true },
   );
   assert.equal(normalizePath(match2), normalizePath(file2));
 });
 
-test("discoverOmpSession newest-wins tie-break when titles are equal or not specified", (t) => {
+test("discoverOmpSession newest-wins tie-break when titles are equal or not specified", async (t) => {
   const tmpBase = path.join(process.cwd(), ".tmp", `test-omp-tiebreak-${Date.now()}`);
   const slugDir = path.join(tmpBase, "-repo");
   fs.mkdirSync(slugDir, { recursive: true });
@@ -709,23 +709,23 @@ test("discoverOmpSession newest-wins tie-break when titles are equal or not spec
     JSON.stringify({ type: "session", version: 3, id: "uuid-new", cwd: repo, timestamp: "2026-11-30T03:00:00.000Z" }) + "\n";
   fs.writeFileSync(fileNew, contentNew, "utf8");
 
-  const result = discoverOmpSession(
+  const result = await discoverOmpSession(
     { cwd: repo, title: "Common task" },
     { sessionsDir: tmpBase, homeDir: "C:/Users/testuser", bypassCache: true },
   );
   assert.equal(normalizePath(result), normalizePath(fileNew));
 });
 
-test("discoverOmpSession no-match fallback degrades to bare ['omp']", () => {
+test("discoverOmpSession no-match fallback degrades to bare ['omp']", async () => {
   const emptyBase = path.join(process.cwd(), ".tmp", "non-existent-sessions-dir");
 
-  const result = discoverOmpSession(
+  const result = await discoverOmpSession(
     { cwd: "C:/nonexistent/path" },
     { sessionsDir: emptyBase, bypassCache: true },
   );
   assert.equal(result, null);
 
-  const agentSession = resolveAgentSession(
+  const agentSession = await resolveAgentSession(
     { cwd: "C:/nonexistent/path" },
     null,
     null,
@@ -746,7 +746,7 @@ test("discoverOmpSession no-match fallback degrades to bare ['omp']", () => {
   assert.deepEqual(paneArgv, ["omp"]);
 });
 
-test("discoverOmpSession bounds work with read cap (maxFiles)", (t) => {
+test("discoverOmpSession bounds work with read cap (maxFiles)", async (t) => {
   const tmpBase = path.join(process.cwd(), ".tmp", `test-omp-cap-${Date.now()}`);
   const slugDir = path.join(tmpBase, "-capped-repo");
   fs.mkdirSync(slugDir, { recursive: true });
@@ -771,7 +771,7 @@ test("discoverOmpSession bounds work with read cap (maxFiles)", (t) => {
   const report = {};
   const inspectedFiles = [];
 
-  discoverOmpSession(
+  await discoverOmpSession(
     { cwd: repo, title: "Task 01" },
     {
       sessionsDir: tmpBase,
@@ -787,7 +787,7 @@ test("discoverOmpSession bounds work with read cap (maxFiles)", (t) => {
   assert.equal(inspectedFiles.length, 5);
 });
 
-test("antigravity agent launches plain agy", () => {
+test("antigravity agent launches plain agy", async () => {
   // detectAgent recognizes antigravity and agy
   assert.equal(detectAgent({ app: "antigravity" }, null, null), "antigravity");
   assert.equal(detectAgent({ app: "agy" }, null, null), "antigravity");
@@ -798,7 +798,7 @@ test("antigravity agent launches plain agy", () => {
   );
 
   // resolveAgentSession produces plain record without inventing session path
-  const session = resolveAgentSession(null, null, null, "antigravity");
+  const session = await resolveAgentSession(null, null, null, "antigravity");
   assert.deepEqual(session, {
     source: "herdr:antigravity",
     agent: "antigravity",
@@ -812,7 +812,7 @@ test("antigravity agent launches plain agy", () => {
   assert.deepEqual(resolvePaneArgv({ agent_session: session }), ["agy"]);
 });
 
-test("discoverOmpSession in-memory cache avoids redundant disk reads within TTL", (t) => {
+test("discoverOmpSession in-memory cache avoids redundant disk reads within TTL", async (t) => {
   const tmpBase = path.join(process.cwd(), ".tmp", `test-omp-cache-${Date.now()}`);
   const slugDir = path.join(tmpBase, "-cached-repo");
   fs.mkdirSync(slugDir, { recursive: true });
@@ -840,12 +840,12 @@ test("discoverOmpSession in-memory cache avoids redundant disk reads within TTL"
   };
 
   // First call reads from disk
-  const res1 = discoverOmpSession({ cwd: repo, title: "Cached Task" }, opt);
+  const res1 = await discoverOmpSession({ cwd: repo, title: "Cached Task" }, opt);
   assert.equal(normalizePath(res1), normalizePath(file));
   assert.equal(readCount, 1);
 
   // Second call uses in-memory cache (no file read)
-  const res2 = discoverOmpSession({ cwd: repo, title: "Cached Task" }, opt);
+  const res2 = await discoverOmpSession({ cwd: repo, title: "Cached Task" }, opt);
   assert.equal(normalizePath(res2), normalizePath(file));
   assert.equal(readCount, 1, "Cache hit must not inspect files again");
 });
@@ -854,14 +854,14 @@ test("restore applied twice with the same session creates spaces only the first 
   const tmpBase = path.join(process.cwd(), ".tmp", `test-restore-twice-${Date.now()}`);
   const markerFile = path.join(tmpBase, "session-restore-marker.json");
   fs.mkdirSync(tmpBase, { recursive: true });
-  t.after(() => {
+  t.after(async () => {
     try {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     } catch {}
-    clearRestoreMarker({ markerPath: markerFile });
+    await clearRestoreMarker({ markerPath: markerFile });
   });
 
-  clearRestoreMarker({ markerPath: markerFile });
+  await clearRestoreMarker({ markerPath: markerFile });
 
   let liveSpaces = [
     { id: "init-space-1", folder: "C:/Users/default", tabs: [{ id: "tab-init" }] },
@@ -968,14 +968,14 @@ test("restore does nothing when every workspace already exists", async (t) => {
   const tmpBase = path.join(process.cwd(), ".tmp", `test-restore-exists-${Date.now()}`);
   const markerFile = path.join(tmpBase, "session-restore-marker.json");
   fs.mkdirSync(tmpBase, { recursive: true });
-  t.after(() => {
+  t.after(async () => {
     try {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     } catch {}
-    clearRestoreMarker({ markerPath: markerFile });
+    await clearRestoreMarker({ markerPath: markerFile });
   });
 
-  clearRestoreMarker({ markerPath: markerFile });
+  await clearRestoreMarker({ markerPath: markerFile });
 
   // Live spaces already have hungnguyen and rvcadmin
   const liveSpaces = [
@@ -1058,7 +1058,7 @@ test("restore does nothing when every workspace already exists", async (t) => {
   assert.equal(spaceNewCalls.length, 0, "Must not create any spaces when every workspace is already live");
 });
 
-test("capture dedupes a session containing 3 identical workspaces down to 1", () => {
+test("capture dedupes a session containing 3 identical workspaces down to 1", async () => {
   // 3 identical spaces representing the duplication runaway bug reported by the engineer
   const duplicateSpaces = [
     { id: "space-1", custom_name: "hungnguyen", folder: "C:/Users/hungnguyen", tabs: [{ id: "tab-1", custom_name: "hungnguyen" }] },
@@ -1077,7 +1077,7 @@ test("capture dedupes a session containing 3 identical workspaces down to 1", ()
   ];
 
   // Capture session should deduplicate 3 spaces into 1
-  const session = captureSession(
+  const session = await captureSession(
     duplicateSpaces,
     duplicatePanes,
     duplicateTerminals,
@@ -1115,14 +1115,14 @@ test("the marker blocks automatic restore on re-init but not a manual restore", 
   const tmpBase = path.join(process.cwd(), ".tmp", `test-marker-blocks-${Date.now()}`);
   const markerFile = path.join(tmpBase, "session-restore-marker.json");
   fs.mkdirSync(tmpBase, { recursive: true });
-  t.after(() => {
+  t.after(async () => {
     try {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     } catch {}
-    clearRestoreMarker({ markerPath: markerFile });
+    await clearRestoreMarker({ markerPath: markerFile });
   });
 
-  clearRestoreMarker({ markerPath: markerFile });
+  await clearRestoreMarker({ markerPath: markerFile });
 
   const sessionTimestamp = 1732952000000;
   const session = {
@@ -1140,29 +1140,29 @@ test("the marker blocks automatic restore on re-init but not a manual restore", 
   const markerOptions = { markerPath: markerFile };
 
   // Initial state: no marker -> automatic restore is needed
-  assert.equal(isRestoreNeeded(session, markerOptions), true);
+  assert.equal(await isRestoreNeeded(session, markerOptions), true);
 
   // Set marker to applied session timestamp (simulating successful restore or previous run)
-  setRestoreMarker(sessionTimestamp, markerOptions);
+  await setRestoreMarker(sessionTimestamp, markerOptions);
 
-  const readMarker = getRestoreMarker(markerOptions);
+  const readMarker = await getRestoreMarker(markerOptions);
   assert.ok(readMarker, "Marker must exist on disk / memory");
   assert.equal(readMarker.appliedTimestamp, sessionTimestamp);
   assert.equal(readMarker.sessionTimestamp, sessionTimestamp);
 
   // Automatic check on re-init with same timestamp -> blocked!
-  assert.equal(isRestoreNeeded(session, markerOptions), false, "Marker blocks automatic restore on re-init");
+  assert.equal(await isRestoreNeeded(session, markerOptions), false, "Marker blocks automatic restore on re-init");
 
   // Automatic check on re-init with older timestamp -> blocked!
   const olderSession = { ...session, timestamp: sessionTimestamp - 5000 };
-  assert.equal(isRestoreNeeded(olderSession, markerOptions), false, "Marker blocks older session restore");
+  assert.equal(await isRestoreNeeded(olderSession, markerOptions), false, "Marker blocks older session restore");
 
   // Automatic check with newer session timestamp -> allowed!
   const newerSession = { ...session, timestamp: sessionTimestamp + 5000 };
-  assert.equal(isRestoreNeeded(newerSession, markerOptions), true, "Newer session timestamp is allowed");
+  assert.equal(await isRestoreNeeded(newerSession, markerOptions), true, "Newer session timestamp is allowed");
 
   // Manual restore (force: true) -> NEVER blocked by marker!
-  assert.equal(isRestoreNeeded(session, { ...markerOptions, force: true }), true, "Manual restore (force: true) is not blocked");
+  assert.equal(await isRestoreNeeded(session, { ...markerOptions, force: true }), true, "Manual restore (force: true) is not blocked");
 
   // Verify applySessionRestore respects marker vs manual force
   let createdCount = 0;
