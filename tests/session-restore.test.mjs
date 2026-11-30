@@ -34,7 +34,7 @@ import {
   RESTORE_MARKER_SHARED_KEY,
   RESTORE_MARKER_FILENAME,
   RESTORE_STATE_SHARED_KEY,
-} from "../model.js";
+} from "../mods/session-restore/model.js";
 
 test("isIdleShell correctly identifies shell binaries", () => {
   assert.equal(isIdleShell("nu"), true);
@@ -588,17 +588,17 @@ test("cleanTitle and getOmpSessionSlug format sessions and titles correctly", ()
   // Slug derivation
   assert.equal(
     getOmpSessionSlug(
-      "C:/Users/a5134005/hungquangnguyen/FSP/bunny-chief-of-staff",
-      "C:/Users/a5134005",
+      "C:/Users/testuser/FSP/bunny-chief-of-staff",
+      "C:/Users/testuser",
     ),
-    "-hungquangnguyen-FSP-bunny-chief-of-staff",
+    "-FSP-bunny-chief-of-staff",
   );
   assert.equal(
-    getOmpSessionSlug("C:/Users/a5134005", "C:/Users/a5134005"),
+    getOmpSessionSlug("C:/Users/testuser", "C:/Users/testuser"),
     "-",
   );
   assert.equal(
-    getOmpSessionSlug("C:/tmp/project", "C:/Users/a5134005"),
+    getOmpSessionSlug("C:/tmp/project", "C:/Users/testuser"),
     "-tmp-project",
   );
 });
@@ -887,8 +887,8 @@ test("restore applied twice with the same session creates spaces only the first 
       const target = liveSpaces.find((s) => s.id === args.id);
       if (target) {
         target.custom_name = args.name;
-        target.folder = "C:/Users/hungnguyen";
-        livePanes[0].cwd = "C:/Users/hungnguyen";
+        target.folder = "C:/Users/alice";
+        livePanes[0].cwd = "C:/Users/alice";
       }
     }
   };
@@ -899,14 +899,14 @@ test("restore applied twice with the same session creates spaces only the first 
     active: 0,
     workspaces: [
       {
-        custom_name: "hungnguyen",
-        identity_cwd: "C:/Users/hungnguyen",
+        custom_name: "alice",
+        identity_cwd: "C:/Users/alice",
         tabs: [
           {
-            custom_name: "hungnguyen",
+            custom_name: "alice",
             panes: {
               "1": {
-                cwd: "C:/Users/hungnguyen",
+                cwd: "C:/Users/alice",
                 label: "nu.exe",
                 argv: ["nu.exe"],
               },
@@ -915,14 +915,14 @@ test("restore applied twice with the same session creates spaces only the first 
         ],
       },
       {
-        custom_name: "rvcadmin",
-        identity_cwd: "C:/Users/rvcadmin",
+        custom_name: "bob",
+        identity_cwd: "C:/Users/bob",
         tabs: [
           {
-            custom_name: "rvcadmin",
+            custom_name: "bob",
             panes: {
               "1": {
-                cwd: "C:/Users/rvcadmin",
+                cwd: "C:/Users/bob",
                 label: "nu.exe",
                 argv: ["nu.exe"],
               },
@@ -979,28 +979,28 @@ test("restore does nothing when every workspace already exists", async (t) => {
 
   await clearRestoreMarker({ markerPath: markerFile });
 
-  // Live spaces already have hungnguyen and rvcadmin
+  // Live spaces already have alice and bob
   const liveSpaces = [
     {
       id: "live-space-1",
-      custom_name: "hungnguyen",
-      folder: "C:/Users/hungnguyen",
-      tabs: [{ id: "tab-1", custom_name: "hungnguyen" }],
+      custom_name: "alice",
+      folder: "C:/Users/alice",
+      tabs: [{ id: "tab-1", custom_name: "alice" }],
     },
     {
       id: "live-space-2",
-      custom_name: "rvcadmin",
-      folder: "C:/Users/rvcadmin",
-      tabs: [{ id: "tab-2", custom_name: "rvcadmin" }],
+      custom_name: "bob",
+      folder: "C:/Users/bob",
+      tabs: [{ id: "tab-2", custom_name: "bob" }],
     },
   ];
   const livePanes = [
-    { pane: "1", tab: "tab-1", cwd: "C:/Users/hungnguyen" },
-    { pane: "2", tab: "tab-2", cwd: "C:/Users/rvcadmin" },
+    { pane: "1", tab: "tab-1", cwd: "C:/Users/alice" },
+    { pane: "2", tab: "tab-2", cwd: "C:/Users/bob" },
   ];
   const liveTerminals = [
-    { address: "term-1", cwd: "C:/Users/hungnguyen", foreground: { name: "nu.exe" } },
-    { address: "term-2", cwd: "C:/Users/rvcadmin", foreground: { name: "nu.exe" } },
+    { address: "term-1", cwd: "C:/Users/alice", foreground: { name: "nu.exe" } },
+    { address: "term-2", cwd: "C:/Users/bob", foreground: { name: "nu.exe" } },
   ];
 
   const commands = [];
@@ -1014,25 +1014,25 @@ test("restore does nothing when every workspace already exists", async (t) => {
     active: 0,
     workspaces: [
       {
-        custom_name: "hungnguyen",
-        identity_cwd: "C:/Users/hungnguyen",
+        custom_name: "alice",
+        identity_cwd: "C:/Users/alice",
         tabs: [
           {
-            custom_name: "hungnguyen",
+            custom_name: "alice",
             panes: {
-              "1": { cwd: "C:/Users/hungnguyen", label: "nu.exe" },
+              "1": { cwd: "C:/Users/alice", label: "nu.exe" },
             },
           },
         ],
       },
       {
-        custom_name: "rvcadmin",
-        identity_cwd: "C:/Users/rvcadmin",
+        custom_name: "bob",
+        identity_cwd: "C:/Users/bob",
         tabs: [
           {
-            custom_name: "rvcadmin",
+            custom_name: "bob",
             panes: {
-              "1": { cwd: "C:/Users/rvcadmin", label: "nu.exe" },
+              "1": { cwd: "C:/Users/bob", label: "nu.exe" },
             },
           },
         ],
@@ -1063,19 +1063,19 @@ test("restore does nothing when every workspace already exists", async (t) => {
 test("capture dedupes a session containing 3 identical workspaces down to 1", async () => {
   // 3 identical spaces representing the duplication runaway bug reported by the engineer
   const duplicateSpaces = [
-    { id: "space-1", custom_name: "hungnguyen", folder: "C:/Users/hungnguyen", tabs: [{ id: "tab-1", custom_name: "hungnguyen" }] },
-    { id: "space-2", custom_name: "hungnguyen", folder: "C:/Users/hungnguyen", tabs: [{ id: "tab-2", custom_name: "hungnguyen" }] },
-    { id: "space-3", custom_name: "hungnguyen", folder: "C:/Users/hungnguyen", tabs: [{ id: "tab-3", custom_name: "hungnguyen" }] },
+    { id: "space-1", custom_name: "alice", folder: "C:/Users/alice", tabs: [{ id: "tab-1", custom_name: "alice" }] },
+    { id: "space-2", custom_name: "alice", folder: "C:/Users/alice", tabs: [{ id: "tab-2", custom_name: "alice" }] },
+    { id: "space-3", custom_name: "alice", folder: "C:/Users/alice", tabs: [{ id: "tab-3", custom_name: "alice" }] },
   ];
   const duplicatePanes = [
-    { pane: "1", tab: "tab-1", cwd: "C:/Users/hungnguyen", terminal: "term-1" },
-    { pane: "2", tab: "tab-2", cwd: "C:/Users/hungnguyen", terminal: "term-2" },
-    { pane: "3", tab: "tab-3", cwd: "C:/Users/hungnguyen", terminal: "term-3" },
+    { pane: "1", tab: "tab-1", cwd: "C:/Users/alice", terminal: "term-1" },
+    { pane: "2", tab: "tab-2", cwd: "C:/Users/alice", terminal: "term-2" },
+    { pane: "3", tab: "tab-3", cwd: "C:/Users/alice", terminal: "term-3" },
   ];
   const duplicateTerminals = [
-    { address: "term-1", cwd: "C:/Users/hungnguyen", foreground: { name: "nu.exe" } },
-    { address: "term-2", cwd: "C:/Users/hungnguyen", foreground: { name: "nu.exe" } },
-    { address: "term-3", cwd: "C:/Users/hungnguyen", foreground: { name: "nu.exe" } },
+    { address: "term-1", cwd: "C:/Users/alice", foreground: { name: "nu.exe" } },
+    { address: "term-2", cwd: "C:/Users/alice", foreground: { name: "nu.exe" } },
+    { address: "term-3", cwd: "C:/Users/alice", foreground: { name: "nu.exe" } },
   ];
 
   // Capture session should deduplicate 3 spaces into 1
@@ -1088,25 +1088,25 @@ test("capture dedupes a session containing 3 identical workspaces down to 1", as
   );
 
   assert.equal(session.workspaces.length, 1, "Must collapse 3 identical workspaces down to 1");
-  assert.equal(session.workspaces[0].custom_name, "hungnguyen");
-  assert.equal(normalizePath(session.workspaces[0].identity_cwd), "C:/Users/hungnguyen");
+  assert.equal(session.workspaces[0].custom_name, "alice");
+  assert.equal(normalizePath(session.workspaces[0].identity_cwd), "C:/Users/alice");
 
   // Also test direct dedupeWorkspaces helper
   const rawWorkspaces = [
     {
-      custom_name: "hungnguyen",
-      identity_cwd: "C:/Users/hungnguyen",
-      tabs: [{ panes: { "1": { cwd: "C:/Users/hungnguyen", label: "nu.exe" } } }],
+      custom_name: "alice",
+      identity_cwd: "C:/Users/alice",
+      tabs: [{ panes: { "1": { cwd: "C:/Users/alice", label: "nu.exe" } } }],
     },
     {
-      custom_name: "hungnguyen",
-      identity_cwd: "C:/Users/hungnguyen",
-      tabs: [{ panes: { "1": { cwd: "C:/Users/hungnguyen", label: "nu.exe" } } }],
+      custom_name: "alice",
+      identity_cwd: "C:/Users/alice",
+      tabs: [{ panes: { "1": { cwd: "C:/Users/alice", label: "nu.exe" } } }],
     },
     {
-      custom_name: "hungnguyen",
-      identity_cwd: "C:/Users/hungnguyen",
-      tabs: [{ panes: { "1": { cwd: "C:/Users/hungnguyen", label: "nu.exe" } } }],
+      custom_name: "alice",
+      identity_cwd: "C:/Users/alice",
+      tabs: [{ panes: { "1": { cwd: "C:/Users/alice", label: "nu.exe" } } }],
     },
   ];
   const deduped = dedupeWorkspaces(rawWorkspaces);
@@ -1439,7 +1439,7 @@ test("recordRestoreState writes session-restore:state once per change and never 
 });
 
 test("dedupeWorkspaces collapses two unnamed workspaces whose only difference is a volatile tab title", () => {
-  const folder = "C:/Users/a5134005/hungquangnguyen/work/herdr-bunny-custom";
+  const folder = "C:/Users/testuser/work/herdr-bunny-custom";
   const mk = (title) => ({
     custom_name: null,
     identity_cwd: folder,
@@ -1454,7 +1454,7 @@ test("dedupeWorkspaces collapses two unnamed workspaces whose only difference is
 });
 
 test("a saved unnamed workspace key equals the live space key even when the tab title changed", () => {
-  const folder = "C:/Users/a5134005/hungquangnguyen/work/herdr-bunny-custom";
+  const folder = "C:/Users/testuser/work/herdr-bunny-custom";
   const saved = {
     custom_name: null,
     identity_cwd: folder,
@@ -1482,7 +1482,7 @@ test("a saved unnamed workspace key equals the live space key even when the tab 
 });
 
 test("two named spaces at the same folder stay distinct", () => {
-  const folder = "C:/Users/a5134005/repo";
+  const folder = "C:/Users/testuser/repo";
   const mk = (name) => ({
     custom_name: name,
     identity_cwd: folder,
@@ -1495,7 +1495,7 @@ test("two named spaces at the same folder stay distinct", () => {
 test("an unnamed space whose auto-derived name is the repo still matches the saved workspace at its folder", () => {
   // Unnamed SpaceInfo.name follows the first terminal's cwd (here a repo one
   // level below the space folder), so it must not enter the key at all.
-  const folder = "C:\\Users\\a5134005";
+  const folder = "C:\\Users\\testuser";
   const saved = {
     custom_name: null,
     identity_cwd: folder,
@@ -1519,7 +1519,7 @@ test("an unnamed space whose auto-derived name is the repo still matches the sav
 });
 
 test("the same folder on two machines stays distinct", () => {
-  const folder = "/home/rvcadmin/bunny/repos/herdr-bunny-custom";
+  const folder = "/home/devuser/bunny/repos/herdr-bunny-custom";
   const mk = (machine) => ({
     custom_name: null,
     identity_cwd: folder,
@@ -1527,7 +1527,7 @@ test("the same folder on two machines stays distinct", () => {
     tabs: [{ id: "t", custom_name: null, panes: { "1": { cwd: folder, label: "omp", agent: "omp" } } }],
   });
   assert.equal(
-    dedupeWorkspaces([mk("rvcadmin@10.231.18.155"), mk("hungnguyen@10.231.18.156")]).length,
+    dedupeWorkspaces([mk("dev@192.0.2.1"), mk("dev@192.0.2.2")]).length,
     2,
     "Machine must be part of the identity key",
   );
