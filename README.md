@@ -1,6 +1,7 @@
 # Session Restore
 
 <p align="center">
+  <a href="https://github.com/hungnguyen1503/herdr-session-restore/actions/workflows/ci.yml"><img alt="tests" src="https://github.com/hungnguyen1503/herdr-session-restore/actions/workflows/ci.yml/badge.svg?branch=master"></a>
   <img alt="Node 22" src="https://img.shields.io/badge/Node-22-3C873A?logo=node.js&logoColor=white">
   <img alt="Herdr 0.1.18+" src="https://img.shields.io/badge/Herdr-0.1.18%2B-89b4fa">
   <a href="LICENSE"><img alt="license MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
@@ -18,6 +19,8 @@
 A background mod for the Herdr desktop app (`herdr-app`) that persists the working session — workspaces, tabs, terminal panes, working directories, launch commands and running agent sessions — across application restarts and PC reboots. On launch it re-creates the recorded spaces and relaunches OMP agents with `omp --restore <session>.jsonl`, so interrupted turns resume where they stopped; the desktop app itself only remembers window geometry and tab selection keys, losing everything else. `session-restore` reads and writes only its own session files: it never mutates the layout tree, never touches `window.json` or `view.json`, and never closes a workspace the user has already interacted with.
 
 ## Features
+
+![session-restore: workspaces and agent turns come back after a restart](docs/demo/session-restore.gif)
 
 - **Interval snapshots** — captures live spaces, tabs, terminal `cwd` and `argv`, active agents (`omp`, `antigravity`), `agent_session` JSONL paths and task prompt labels every 30 seconds via `cx.timer.every`.
 - **On-disk agent session discovery** — `herdr-app 0.1.18` exposes no `agent_session` path in its public API, so the mod discovers active OMP sessions from `~/.omp/agent/sessions/<slug>`: it matches the normalized `cwd` on line 2, disambiguates candidates by cleaned line-1 titles, breaks ties with the newest timestamp, bounds disk I/O with a 20-file cap and 4 KB partial reads, and caches results for 60 seconds.

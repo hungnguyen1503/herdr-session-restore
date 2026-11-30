@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: unit tests
+        run: npm test
+        shell: bash
+      - name: demo gif matches its spec
+        if: runner.os == 'linux'
+        run: |
+          pip install pillow
+          python scripts/make_demo_gif.py \
+            --spec docs/demo/session-restore.demo.json \
+            --out docs/demo/session-restore.gif
+          git diff --exit-code docs/demo/session-restore.gif

@@ -1,0 +1,12 @@
+# Generated typing files and scripts
+gpui-kit.d.ts linguist-generated=true
+jsconfig.json linguist-vendored=true
+
+# Batch files need CRLF; POSIX scripts need LF
+*.cmd text eol=crlf
+*.sh text eol=lf
+*.ps1 text eol=crlf
+
+# GIFs are binary, never text-diffed
+*.gif binary
+*.png binary

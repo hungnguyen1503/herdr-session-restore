@@ -1,0 +1,49 @@
+{
+  "title": "session restore",
+  "cols": 76,
+  "rows": 12,
+  "fontPx": 15,
+  "stepMs": 150,
+  "scenes": [
+    {
+      "lines": [
+        "$ herdr-app",
+        "",
+        "  quit at        12:04",
+        "  capture flushed  ~/config/herdr-app/session.json",
+        "  pending saves    none",
+        "",
+        "# app closed: every workspace, tab and agent turn",
+        "# is already on disk — nothing left unsaved."
+      ],
+      "hold": 10
+    },
+    {
+      "lines": [
+        "$ herdr-app",
+        "  restoring session from 12:04 ...",
+        "",
+        "  workspace acme   ~/src/demo/acme    2 tabs",
+        "  workspace web    ~/src/demo/web     omp agent",
+        "",
+        "# spaces and agent sessions come back on launch;",
+        "# the key check skips anything that already exists."
+      ],
+      "hold": 12
+    },
+    {
+      "lines": [
+        "$ herdr-app",
+        "",
+        "  agent turn       resumed",
+        "  session file     ~/omp/agent/sessions/-src-demo-web/turn.jsonl",
+        "",
+        "  > continue the refactor where it stopped",
+        "  ... working",
+        ""
+      ],
+      "hold": 14,
+      "cursor": { "line": 6, "col": 28 }
+    }
+  ]
+}
