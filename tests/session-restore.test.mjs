@@ -1939,3 +1939,38 @@ test("marker-skip is not honoured when the live host lost the applied spaces", a
   await setRestoreMarker(ts, { markerPath: markerFile });
   assert.equal(await isRestoreNeeded(session, { markerPath: markerFile, spaces: () => [] }), false);
 });
+
+test("final-shutdown capture keeps a pane's OMP agent after its process exited; ticks do not", async () => {
+  const sessionPath = "C:/Users/test/.omp/agent/sessions/-proj/2026-11-30T10-00-00Z_abc.jsonl";
+  const spaces = [
+    {
+      id: "w1",
+      name: "proj",
+      named: true,
+      folder: "C:/Users/test/proj",
+      active: true,
+      tabs: [{ id: "tab-1", name: "work", active: true }],
+    },
+  ];
+  const livePanes = [{ pane: "p1", tab: "tab-1", terminal: "t1", cwd: "C:/Users/test/proj", focused: true }];
+  const ompTerminals = [{ address: "t1", foreground: { name: "omp.exe", argv: ["omp.exe", "--resume", sessionPath] } }];
+  const exitedTerminals = [{ address: "t1", foreground: { name: "node.exe", argv: ["node.exe"] } }];
+
+  const before = await captureSession(spaces, livePanes, ompTerminals, null, []);
+  assert.equal(before.workspaces[0].tabs[0].panes["1"].agent, "omp");
+
+  const shutdown = await captureSession(spaces, livePanes, exitedTerminals, null, [], {
+    previousSession: before,
+    carryAgents: true,
+  });
+  const carried = shutdown.workspaces[0].tabs[0].panes["1"];
+  assert.equal(carried.agent, "omp");
+  assert.equal(carried.agent_session.value, sessionPath);
+  assert.deepEqual(resolvePaneArgv(carried), ["omp", "--restore", sessionPath]);
+
+  const tick = await captureSession(spaces, livePanes, exitedTerminals, null, [], {
+    previousSession: before,
+  });
+  assert.equal(tick.workspaces[0].tabs[0].panes["1"].agent, null);
+  assert.equal(tick.workspaces[0].tabs[0].panes["1"].agent_session, null);
+});

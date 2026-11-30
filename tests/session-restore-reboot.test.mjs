@@ -1,0 +1,285 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import {
+  applySessionRestore,
+  captureSession,
+  countSessionPanes,
+  decideSessionSave,
+  isValidSession,
+} from "../mods/session-restore/model.js";
+
+const GRACE_MS = 120000;
+const CHIEF_CWD = "C:/Users/test/proj/chief";
+const SCOPE_CWD = "C:/Users/test/proj/scope";
+const CHIEF = "C:/Users/test/.omp/agent/sessions/-proj-chief/2026-11-30T10-00-00Z_chief.jsonl";
+const WORKER_A = "C:/Users/test/.omp/agent/sessions/-proj-scope/2026-11-30T10-05-00Z_wa.jsonl";
+const WORKER_B = "C:/Users/test/.omp/agent/sessions/-proj-scope/2026-11-30T10-06-00Z_wb.jsonl";
+
+function ompTerminal(address, sessionPath) {
+  return { address, foreground: { name: "omp.exe", argv: ["omp.exe", "--resume", sessionPath] } };
+}
+
+function shellTerminal(address) {
+  return { address, foreground: { name: "pwsh.exe", argv: ["pwsh.exe"] } };
+}
+
+// Live host before the reboot: a chief space and a worker space with two tabs, each pane running OMP.
+function liveHostBeforeReboot() {
+  const spaces = [
+    {
+      id: "wsChief",
+      name: "chief",
+      named: true,
+      folder: CHIEF_CWD,
+      active: true,
+      tabs: [{ id: "tChief", name: "chief", named: true, active: true }],
+    },
+    {
+      id: "wsWork",
+      name: "workers",
+      named: true,
+      folder: SCOPE_CWD,
+      active: false,
+      tabs: [
+        { id: "tA", name: "worker-a", named: true, active: true },
+        { id: "tB", name: "worker-b", named: true, active: false },
+      ],
+    },
+  ];
+  const panes = [
+    { pane: "pChief", tab: "tChief", terminal: "tmChief", cwd: CHIEF_CWD, focused: true },
+    { pane: "pA", tab: "tA", terminal: "tmA", cwd: SCOPE_CWD, focused: true },
+    { pane: "pB", tab: "tB", terminal: "tmB", cwd: SCOPE_CWD, focused: false },
+  ];
+  const terminals = [ompTerminal("tmChief", CHIEF), ompTerminal("tmA", WORKER_A), ompTerminal("tmB", WORKER_B)];
+  return { spaces, panes, terminals };
+}
+
+// Fresh app start: one pristine space with an idle shell, as the host boots it.
+function bootHost() {
+  return {
+    spaces: [
+      {
+        id: "boot",
+        folder: "C:/Users/test",
+        active: true,
+        tabs: [{ id: "bootTab", name: "", named: false, active: true }],
+      },
+    ],
+    panes: [{ pane: "bootPane", tab: "bootTab", terminal: "bootTerm", cwd: "C:/Users/test", focused: true }],
+    terminals: [shellTerminal("bootTerm")],
+  };
+}
+
+// In-memory stand-in for the herdr command surface used by applySessionRestore.
+// A launched terminal starts as an idle shell; bootOmp() makes its agent visible,
+// the way a restored omp process shows up once it has started.
+function createFakeHost(initial) {
+  const spaces = initial.spaces;
+  const panes = initial.panes;
+  const terminals = initial.terminals;
+  const launches = [];
+  const launchedTerminals = [];
+  let seq = 0;
+
+  const addPane = (tabId, folder, argv) => {
+    seq++;
+    const terminalId = `rt${seq}`;
+    panes.push({ pane: `rp${seq}`, tab: tabId, terminal: terminalId, cwd: folder, focused: false });
+    terminals.push(shellTerminal(terminalId));
+    if (Array.isArray(argv)) {
+      launches.push(argv);
+      launchedTerminals.push({ terminalId, argv });
+    }
+  };
+
+  const run = (name, args = {}) => {
+    switch (name) {
+      case "space.new": {
+        seq++;
+        const tabId = `rtab${seq}`;
+        spaces.push({
+          id: `rs${seq}`,
+          name: args.name,
+          named: Boolean(args.name),
+          folder: args.folder,
+          active: false,
+          tabs: [{ id: tabId, name: args.tab, named: Boolean(args.tab), active: true }],
+        });
+        addPane(tabId, args.folder, args.argv);
+        return null;
+      }
+      case "tab.new": {
+        seq++;
+        const tabId = `rtab${seq}`;
+        const space = spaces.find((s) => s.id === args.space);
+        space.tabs.push({ id: tabId, name: args.name, named: Boolean(args.name), active: false });
+        addPane(tabId, args.folder, args.argv);
+        return null;
+      }
+      case "space.close": {
+        const idx = spaces.findIndex((s) => s.id === args.id);
+        const tabIds = new Set(spaces[idx].tabs.map((t) => t.id));
+        for (const p of panes.filter((p) => tabIds.has(p.tab))) {
+          terminals.splice(terminals.findIndex((t) => t.address === p.terminal), 1);
+        }
+        for (let i = panes.length - 1; i >= 0; i--) if (tabIds.has(panes[i].tab)) panes.splice(i, 1);
+        spaces.splice(idx, 1);
+        return null;
+      }
+      case "space.select":
+      case "tab.select":
+        return null;
+      default:
+        throw new Error(`unexpected command ${name}`);
+    }
+  };
+
+  return {
+    spaces: () => spaces,
+    panes: () => panes,
+    terminals: () => terminals,
+    launches,
+    bootOmp() {
+      for (const { terminalId, argv } of launchedTerminals) {
+        const term = terminals.find((t) => t.address === terminalId);
+        term.foreground = { name: "omp.exe", argv: [...argv] };
+      }
+    },
+    restoreOptions() {
+      return {
+        force: true,
+        run,
+        spaces: () => spaces,
+        panes: () => panes,
+        terminals: () => terminals,
+        agents: () => [],
+        focused: () => null,
+        notify: () => {},
+      };
+    },
+  };
+}
+
+function resumeValues(session) {
+  const values = [];
+  for (const ws of session.workspaces) {
+    for (const tab of ws.tabs) {
+      for (const rec of Object.values(tab.panes)) {
+        if (rec.agent_session?.value) values.push(rec.agent_session.value);
+      }
+    }
+  }
+  return values;
+}
+
+test("reboot: every OMP pane is relaunched exactly once and no early capture replaces the saved session", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "session-restore-reboot-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const sessionFile = path.join(home, "session.json");
+
+  // Before the reboot: ticks persist the live session, chief and worker panes all running OMP.
+  const live = liveHostBeforeReboot();
+  const beforeReboot = await captureSession(live.spaces, live.panes, live.terminals, null, []);
+  assert.equal(countSessionPanes(beforeReboot).agentSessions, 3);
+  fs.writeFileSync(sessionFile, JSON.stringify(beforeReboot, null, 2));
+
+  // App shutdown: agent processes are already gone, so the final capture sees shells.
+  // Carry-forward keeps the OMP records of panes that still exist.
+  const exited = [shellTerminal("tmChief"), shellTerminal("tmA"), shellTerminal("tmB")];
+  const shutdown = await captureSession(live.spaces, live.panes, exited, null, [], {
+    previousSession: beforeReboot,
+    carryAgents: true,
+  });
+  assert.equal(
+    decideSessionSave({ capture: shutdown, lastGood: beforeReboot, restoring: false, graceUntil: 0, now: Date.now() }).save,
+    true,
+  );
+  fs.writeFileSync(sessionFile, JSON.stringify(shutdown, null, 2));
+
+  // Fresh startup. The app rewrites a layout file while starting; restore reads only session.json.
+  fs.mkdirSync(path.join(home, "layouts"), { recursive: true });
+  fs.writeFileSync(path.join(home, "layouts", "Customized.json"), '{"blocks":[]}');
+  const diskBeforeStartup = fs.readFileSync(sessionFile, "utf8");
+  const loaded = JSON.parse(diskBeforeStartup);
+  assert.equal(isValidSession(loaded), true);
+
+  const host = createFakeHost(bootHost());
+
+  // Early tick while the restore is pending: the host holds only the boot shell.
+  const earlyTick = await captureSession(host.spaces(), host.panes(), host.terminals(), null, []);
+  assert.deepEqual(
+    decideSessionSave({ capture: earlyTick, lastGood: loaded, restoring: true, graceUntil: 0, now: Date.now() }),
+    { save: false, reason: "restore-pending" },
+  );
+
+  const result = await applySessionRestore(loaded, host.restoreOptions());
+  assert.equal(result.success, true);
+
+  // Exactly one relaunch per OMP pane, each with its resume command.
+  const relaunched = host.launches.filter((argv) => argv.includes("--restore")).map((argv) => argv[2]);
+  assert.equal(relaunched.length, 3);
+  for (const sessionPath of [CHIEF, WORKER_A, WORKER_B]) {
+    assert.equal(relaunched.filter((p) => p === sessionPath).length, 1, sessionPath);
+  }
+
+  // Grace window after the restore settles: restored panes have not started yet, so a tick is held.
+  const graceUntil = Date.now() + GRACE_MS;
+  const midTick = await captureSession(host.spaces(), host.panes(), host.terminals(), null, []);
+  assert.deepEqual(
+    decideSessionSave({ capture: midTick, lastGood: loaded, restoring: false, graceUntil, now: Date.now() }),
+    { save: false, reason: "degraded-during-grace" },
+  );
+  assert.equal(fs.readFileSync(sessionFile, "utf8"), diskBeforeStartup);
+
+  // Restored OMP processes start: the next tick carries all three resume commands and saves.
+  host.bootOmp();
+  const okTick = await captureSession(host.spaces(), host.panes(), host.terminals(), null, []);
+  assert.deepEqual(
+    decideSessionSave({ capture: okTick, lastGood: loaded, restoring: false, graceUntil, now: Date.now() }),
+    { save: true, reason: "grace-ok" },
+  );
+  fs.writeFileSync(sessionFile, JSON.stringify(okTick, null, 2));
+  assert.deepEqual([...resumeValues(okTick)].sort(), [CHIEF, WORKER_A, WORKER_B].sort());
+  assert.equal(host.launches.length, 3, "no pane is relaunched by the ticks");
+});
+
+test("decideSessionSave lets a deliberate pane close persist once the grace window has passed", () => {
+  const before = {
+    workspaces: [
+      {
+        id: "w",
+        tabs: [
+          {
+            id: "t",
+            panes: {
+              1: { agent_session: { value: CHIEF } },
+              2: { agent_session: { value: WORKER_A } },
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const closedOne = {
+    workspaces: [{ id: "w", tabs: [{ id: "t", panes: { 1: { agent_session: { value: CHIEF } } } }] }],
+  };
+  const now = Date.now();
+
+  assert.equal(
+    decideSessionSave({ capture: closedOne, lastGood: before, restoring: false, graceUntil: now + GRACE_MS, now }).save,
+    false,
+  );
+  assert.equal(
+    decideSessionSave({ capture: closedOne, lastGood: before, restoring: false, graceUntil: now - 1, now }).save,
+    true,
+  );
+  assert.equal(
+    decideSessionSave({ capture: closedOne, lastGood: null, restoring: false, graceUntil: now + GRACE_MS, now }).save,
+    true,
+  );
+});

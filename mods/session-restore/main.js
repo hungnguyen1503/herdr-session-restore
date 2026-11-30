@@ -17,7 +17,7 @@ import {
   closeOverlay,
 } from "herdr";
 
-import { captureSession } from "./model.js";
+import { captureSession, decideSessionSave } from "./model.js";
 import {
   loadSession,
   saveSession,
@@ -33,6 +33,8 @@ import { restoreSession } from "./restore.js";
 const SNAPSHOT_INTERVAL_MS = 30000;
 // Full snapshot files in session-snapshots/ are dumped every 5 ticks (2.5 minutes)
 const SNAPSHOT_FILE_TICKS = 5;
+// Captures are held against the last good save for this long after a restore settles.
+const RESTORE_GRACE_MS = 120000;
 
 export class SessionRestore extends View {
   init(_props, cx) {
@@ -42,6 +44,9 @@ export class SessionRestore extends View {
     this.restoredOnStartup = false;
     this.tickCount = 0;
     this.isSaving = false;
+    // Startup restore holds saves from init until it settles (see the startup spawn).
+    this.restoring = true;
+    this.graceUntil = 0;
     // Diagnostic record mirrored to the shared key session-restore:state so
     // the last startup decision is readable from outside the app.
     this.diag = {
@@ -146,6 +151,8 @@ export class SessionRestore extends View {
           this.diag.lastError = String(err?.message || err);
           console.error("session-restore: startup error", err);
         } finally {
+          this.restoring = false;
+          this.graceUntil = Date.now() + RESTORE_GRACE_MS;
           this.diag.liveSpaces = this.liveSpaceCount();
           this.flushDiagnostics();
         }
@@ -173,6 +180,23 @@ export class SessionRestore extends View {
           await this.handleCommand(cmd, cx);
         }
       });
+    }
+  }
+
+  /**
+   * Runs a restore with saves held for its duration and the grace window after it.
+   *
+   * @param {object} session
+   * @param {object} options
+   * @returns {Promise<{ success: boolean; spacesRestored: number; tabsRestored: number; skipped?: boolean }>}
+   */
+  async runRestore(session, options) {
+    this.restoring = true;
+    try {
+      return await restoreSession(session, options);
+    } finally {
+      this.restoring = false;
+      this.graceUntil = Date.now() + RESTORE_GRACE_MS;
     }
   }
 
@@ -272,9 +296,26 @@ export class SessionRestore extends View {
         currentTerminals,
         currentFocus,
         currentAgents,
-        { homeDir: ompHomeDir },
+        {
+          homeDir: ompHomeDir,
+          previousSession: this.savedSession,
+          carryAgents: isFinalShutdown,
+        },
       );
 
+      const decision = decideSessionSave({
+        capture: session,
+        lastGood: this.savedSession,
+        restoring: this.restoring,
+        graceUntil: this.graceUntil,
+        now: Date.now(),
+      });
+      if (!decision.save) {
+        this.status = `Save held: ${decision.reason}`;
+        this.diag.heldSave = decision.reason;
+        this.flushDiagnostics();
+        return;
+      }
       const writeSnapshot = isFinalShutdown || (this.tickCount % SNAPSHOT_FILE_TICKS === 0);
       await saveSession(session, writeSnapshot);
 
@@ -304,7 +345,7 @@ export class SessionRestore extends View {
         let outcome = null;
         let failure = null;
         try {
-          outcome = await restoreSession(session, { force: true });
+          outcome = await this.runRestore(session, { force: true });
         } catch (err) {
           failure = err;
         }
@@ -435,7 +476,7 @@ export class SessionRestore extends View {
                   let outcome = null;
                   let failure = null;
                   try {
-                    outcome = await restoreSession(session, { force: true });
+                    outcome = await this.runRestore(session, { force: true });
                   } catch (err) {
                     failure = err;
                   }

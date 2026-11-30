@@ -800,6 +800,32 @@ export function dedupeWorkspaces(workspaces, context = {}) {
 }
 
 /**
+ * Indexes the OMP agent records of a previous capture by pane id, so a
+ * capture that runs after the agent processes exited can keep them.
+ *
+ * @param {object|null} session
+ * @returns {Map<string, { agent: string, agent_session: object, label: string|null }>}
+ */
+function indexCarriedAgents(session) {
+  const index = new Map();
+  for (const ws of session?.workspaces || []) {
+    for (const tab of ws?.tabs || []) {
+      for (const rec of Object.values(tab?.panes || {})) {
+        const value = rec?.agent_session?.value;
+        if (rec?.id && rec.agent === "omp" && typeof value === "string" && value) {
+          index.set(String(rec.id), {
+            agent: rec.agent,
+            agent_session: rec.agent_session,
+            label: rec.label || null,
+          });
+        }
+      }
+    }
+  }
+  return index;
+}
+
+/**
  * Capture the working state of the app into a Schema Version 3 session object.
  *
  * @param {import("herdr").SpaceInfo[]} spaces
@@ -837,6 +863,12 @@ export async function captureSession(
     ? options.claimedSessions
     : new Set();
   const paneOptions = { ...options, claimedSessions };
+
+  // Only set for a final-shutdown capture (options.carryAgents): live detection
+  // then runs after the agent processes are gone and would drop every agent.
+  const carriedAgents = options.carryAgents
+    ? indexCarriedAgents(options.previousSession)
+    : new Map();
 
   const workspaces = [];
   for (let sIdx = 0; sIdx < spaces.length; sIdx++) {
@@ -883,11 +915,21 @@ export async function captureSession(
           const term = p.terminal ? terminalMap.get(p.terminal) : null;
           const agentEntry = p.terminal ? agentMap.get(p.terminal) : null;
 
-          const agentKind = detectAgent(p, term, agentEntry);
-          const agentSession = await resolveAgentSession(p, term, agentEntry, agentKind, paneOptions);
+          let agentKind = detectAgent(p, term, agentEntry);
+          let agentSession = await resolveAgentSession(p, term, agentEntry, agentKind, paneOptions);
+          const paneKey = p.pane || p.id;
+          const carried = !agentKind && paneKey ? carriedAgents.get(String(paneKey)) : null;
+          if (carried) {
+            agentKind = carried.agent;
+            agentSession = carried.agent_session;
+            claimedSessions.add(normalizePath(agentSession.value).toLowerCase());
+          }
           const argv = resolveEffectiveArgv(p, term, agentKind, agentSession);
           const cwd = p.cwd || term?.cwd || space.folder || "";
-          const label = resolveEffectiveLabel(p, term, agentEntry);
+          const liveLabel = resolveEffectiveLabel(p, term, agentEntry);
+          const label = carried?.label && (liveLabel === "terminal" || isIdleShell(liveLabel))
+            ? carried.label
+            : liveLabel;
 
           paneRecords[numStr] = {
             id: p.pane || p.id,
@@ -966,6 +1008,48 @@ export async function captureSession(
     collapsed_space_keys: [],
     timestamp: Date.now(),
   };
+}
+
+/**
+ * Counts the panes of a session and the subset that carries a resumable agent session.
+ *
+ * @param {object|null} session
+ * @returns {{ panes: number, agentSessions: number }}
+ */
+export function countSessionPanes(session) {
+  let panes = 0;
+  let agentSessions = 0;
+  for (const ws of session?.workspaces || []) {
+    for (const tab of ws?.tabs || []) {
+      for (const rec of Object.values(tab?.panes || {})) {
+        panes++;
+        if (rec?.agent_session?.value) agentSessions++;
+      }
+    }
+  }
+  return { panes, agentSessions };
+}
+
+/**
+ * Decides whether a capture may replace the last good save.
+ * - While a restore is pending nothing is saved: the host is empty or half-built.
+ * - Within the grace window after a restore, a capture with fewer panes or agent
+ *   sessions than the last good save is held: restored panes launch after the
+ *   restore returns, so an early capture sees shells.
+ * - Otherwise every capture saves, so a closed pane is persisted.
+ *
+ * @param {{ capture: object, lastGood: object|null, restoring: boolean, graceUntil: number, now: number }} input
+ * @returns {{ save: boolean, reason: string }}
+ */
+export function decideSessionSave({ capture, lastGood, restoring, graceUntil, now }) {
+  if (restoring) return { save: false, reason: "restore-pending" };
+  if (!lastGood || now >= graceUntil) return { save: true, reason: "settled" };
+  const next = countSessionPanes(capture);
+  const prev = countSessionPanes(lastGood);
+  if (next.panes < prev.panes || next.agentSessions < prev.agentSessions) {
+    return { save: false, reason: "degraded-during-grace" };
+  }
+  return { save: true, reason: "grace-ok" };
 }
 
 /**
