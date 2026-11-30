@@ -678,45 +678,52 @@ export function resolveWorkspaceNameKey(item) {
   if (item.named && item.name && typeof item.name === "string") {
     return cleanTitle(item.name).toLowerCase();
   }
-  // 3. First tab custom_name or tab name
   const firstTab = Array.isArray(item.tabs) ? item.tabs[0] : null;
+  // 3. Explicitly renamed first tab (user-owned, stable)
   if (firstTab?.custom_name && typeof firstTab.custom_name === "string") {
     return cleanTitle(firstTab.custom_name).toLowerCase();
   }
-  if (
-    firstTab?.name &&
-    typeof firstTab.name === "string" &&
-    !isIdleShell(firstTab.name) &&
-    firstTab.name !== "terminal"
-  ) {
-    return cleanTitle(firstTab.name).toLowerCase();
-  }
-  // 4. Primary pane label (if not idle shell)
-  if (firstTab?.panes && typeof firstTab.panes === "object") {
-    const pane1 = Array.isArray(firstTab.panes)
-      ? firstTab.panes[0]
-      : (firstTab.panes["1"] || Object.values(firstTab.panes)[0]);
-    if (
-      pane1?.label &&
-      typeof pane1.label === "string" &&
-      !isIdleShell(pane1.label) &&
-      pane1.label !== "terminal"
-    ) {
-      return cleanTitle(pane1.label).toLowerCase();
-    }
-  }
-  // 5. Fallback to item.name if present
-  if (item.name && typeof item.name === "string") {
-    return cleanTitle(item.name).toLowerCase();
-  }
-  // 6. Fallback to folder basename
+
+  // Everything below is an UNNAMED space: its identity is the folder, which
+  // getWorkspaceKey folds into the key directly. The name slot must stay
+  // empty here because the remaining candidates are volatile: OMP rewrites
+  // tab titles on every prompt, pane labels track those titles, and
+  // SpaceInfo.name for an unnamed space follows the first terminal's cwd
+  // (herdr.d.ts: "where its first terminal is now (repo, else folder, ~)").
+  // A volatile name slot was the duplicate-space runaway vector: the saved
+  // key stopped matching the live key after a prompt renamed a tab.
   const folder = item.identity_cwd || item.folder || "";
   if (folder) {
-    const norm = normalizePath(folder).replace(/\/+$/, "");
+    return "";
+  }
+
+  // Folder empty: fall back to the basename of where the terminals actually
+  // are (the pane cwd), which is the auto-derived folder name.
+  const primaryPane = firstTab?.panes
+    ? (Array.isArray(firstTab.panes)
+        ? firstTab.panes[0]
+        : (firstTab.panes["1"] || Object.values(firstTab.panes)[0]))
+    : null;
+  const paneCwd = primaryPane?.cwd;
+  if (paneCwd) {
+    const norm = normalizePath(paneCwd).replace(/\/+$/, "");
     const base = path.basename(norm);
     if (base) {
       return cleanTitle(base).toLowerCase();
     }
+  }
+
+  // Both folder and basename empty: last resort, the tab title or pane
+  // label, so degenerate spaces still get some distinguishing handle.
+  const volatileName =
+    (firstTab?.name && typeof firstTab.name === "string" && !isIdleShell(firstTab.name) && firstTab.name !== "terminal"
+      ? firstTab.name
+      : null) ||
+    (primaryPane?.label && typeof primaryPane.label === "string" && !isIdleShell(primaryPane.label) && primaryPane.label !== "terminal"
+      ? primaryPane.label
+      : null);
+  if (volatileName) {
+    return cleanTitle(volatileName).toLowerCase();
   }
 
   return "";
@@ -724,7 +731,11 @@ export function resolveWorkspaceNameKey(item) {
 
 /**
  * Builds a stable idempotency key for a saved workspace or live space.
- * Key format: `${name}::${identityCwd}::${firstPaneCwd}::${agentKind}`
+ * Key format: `${name}::${machine}::${identityCwd}::${paneCwd}::${agentKind}`
+ * The name slot is non-empty only for explicitly renamed spaces/tabs (or
+ * degenerate folder-less fallbacks); unnamed spaces are identified by
+ * machine + normalized folder so volatile tab titles cannot break the
+ * saved-vs-live match.
  *
  * @param {any} item - Saved workspace or live SpaceInfo
  * @param {object} [context] - Context with live panes, terminals, agentsList
@@ -736,6 +747,11 @@ export function getWorkspaceKey(item, context = {}) {
   const name = resolveWorkspaceNameKey(item);
   const rawIdentityCwd = item.identity_cwd || item.folder || "";
   let identityCwd = normalizePath(rawIdentityCwd).toLowerCase().replace(/\/+$/, "");
+  const rawMachine = item.machine;
+  const machine =
+    rawMachine === null || rawMachine === undefined || rawMachine === ""
+      ? ""
+      : String(rawMachine).toLowerCase().trim();
 
   let paneCwd = identityCwd;
   let agentKind = "";
@@ -777,7 +793,7 @@ export function getWorkspaceKey(item, context = {}) {
     paneCwd = identityCwd;
   }
 
-  return [name, identityCwd, paneCwd, safeAgent].join("::");
+  return [name, machine, identityCwd, paneCwd, safeAgent].join("::");
 }
 
 /**

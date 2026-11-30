@@ -1437,3 +1437,98 @@ test("recordRestoreState writes session-restore:state once per change and never 
   const retry = await recordRestoreState({ ...state, liveSpaces: 9 }, opts);
   assert.equal(retry, true, "A failed write is retried on the next flush");
 });
+
+test("dedupeWorkspaces collapses two unnamed workspaces whose only difference is a volatile tab title", () => {
+  const folder = "C:/Users/a5134005/hungquangnguyen/work/herdr-bunny-custom";
+  const mk = (title) => ({
+    custom_name: null,
+    identity_cwd: folder,
+    machine: null,
+    tabs: [{ id: "t", custom_name: null, panes: { "1": { cwd: folder, label: title, agent: "omp" } } }],
+  });
+  const deduped = dedupeWorkspaces([
+    mk("SESS: Fix herdr session restore on Windows"),
+    mk("SESR: Fix session-restore duplicate json"),
+  ]);
+  assert.equal(deduped.length, 1, "Unnamed spaces at one folder must collapse despite retitled tabs");
+});
+
+test("a saved unnamed workspace key equals the live space key even when the tab title changed", () => {
+  const folder = "C:/Users/a5134005/hungquangnguyen/work/herdr-bunny-custom";
+  const saved = {
+    custom_name: null,
+    identity_cwd: folder,
+    machine: null,
+    tabs: [{ id: "t1", custom_name: null, panes: { "1": { cwd: folder, label: "SESR: Fix session-restore duplicate json", agent: "omp" } } }],
+  };
+  const live = {
+    id: "sp1",
+    name: "herdr-bunny-custom",
+    named: false,
+    folder,
+    machine: null,
+    tabs: [{ id: "t1", name: "SESS: Fix herdr session restore on Windows" }],
+  };
+  const context = {
+    panes: [{ pane: "1", tab: "t1", cwd: folder, terminal: "term-1" }],
+    terminals: [{ address: "term-1", foreground: { name: "omp.exe" } }],
+    agents: [],
+  };
+  assert.equal(
+    getWorkspaceKey(saved),
+    getWorkspaceKey(live, context),
+    "Retitling a tab on the live side must not break the saved-vs-live match",
+  );
+});
+
+test("two named spaces at the same folder stay distinct", () => {
+  const folder = "C:/Users/a5134005/repo";
+  const mk = (name) => ({
+    custom_name: name,
+    identity_cwd: folder,
+    machine: null,
+    tabs: [{ id: "t", custom_name: null, panes: { "1": { cwd: folder, label: "nu.exe", agent: "" } } }],
+  });
+  assert.equal(dedupeWorkspaces([mk("alpha"), mk("beta")]).length, 2);
+});
+
+test("an unnamed space whose auto-derived name is the repo still matches the saved workspace at its folder", () => {
+  // Unnamed SpaceInfo.name follows the first terminal's cwd (here a repo one
+  // level below the space folder), so it must not enter the key at all.
+  const folder = "C:\\Users\\a5134005";
+  const saved = {
+    custom_name: null,
+    identity_cwd: folder,
+    machine: null,
+    tabs: [{ id: "t1", custom_name: null, panes: { "1": { cwd: folder, label: "bunny-chief-of-staff", agent: null } } }],
+  };
+  const live = {
+    id: "sp0",
+    name: "bunny-chief-of-staff",
+    named: false,
+    folder,
+    machine: null,
+    tabs: [{ id: "t1", name: "bunny-chief-of-staff" }],
+  };
+  const context = {
+    panes: [{ pane: "1", tab: "t1", cwd: folder, terminal: "term-1" }],
+    terminals: [{ address: "term-1", foreground: { name: "pwsh.exe" } }],
+    agents: [],
+  };
+  assert.equal(getWorkspaceKey(saved), getWorkspaceKey(live, context));
+});
+
+test("the same folder on two machines stays distinct", () => {
+  const folder = "/home/rvcadmin/bunny/repos/herdr-bunny-custom";
+  const mk = (machine) => ({
+    custom_name: null,
+    identity_cwd: folder,
+    machine,
+    tabs: [{ id: "t", custom_name: null, panes: { "1": { cwd: folder, label: "omp", agent: "omp" } } }],
+  });
+  assert.equal(
+    dedupeWorkspaces([mk("rvcadmin@10.231.18.155"), mk("hungnguyen@10.231.18.156")]).length,
+    2,
+    "Machine must be part of the identity key",
+  );
+});
