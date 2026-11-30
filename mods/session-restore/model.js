@@ -679,19 +679,15 @@ export function resolveWorkspaceNameKey(item) {
     return cleanTitle(item.name).toLowerCase();
   }
   const firstTab = Array.isArray(item.tabs) ? item.tabs[0] : null;
-  // 3. Explicitly renamed first tab (user-owned, stable)
-  if (firstTab?.custom_name && typeof firstTab.custom_name === "string") {
-    return cleanTitle(firstTab.custom_name).toLowerCase();
-  }
 
-  // Everything below is an UNNAMED space: its identity is the folder, which
-  // getWorkspaceKey folds into the key directly. The name slot must stay
-  // empty here because the remaining candidates are volatile: OMP rewrites
-  // tab titles on every prompt, pane labels track those titles, and
-  // SpaceInfo.name for an unnamed space follows the first terminal's cwd
-  // (herdr.d.ts: "where its first terminal is now (repo, else folder, ~)").
-  // A volatile name slot was the duplicate-space runaway vector: the saved
-  // key stopped matching the live key after a prompt renamed a tab.
+  // Everything below is UNNAMED at the space level. A tab-level custom_name
+  // is deliberately NOT consulted: builds before this fix persisted the
+  // pane's volatile title into saved tabs' custom_name, and live TabInfo
+  // exposes no such field, so trusting it re-opened the duplicate-space
+  // vector (observed live: a hot-reload restore created 4 duplicate spaces
+  // from a session.json whose saved tab custom_name was an OMP title).
+  // Only after a clean capture does saved custom_name mean "user renamed",
+  // and even then the space folder already disambiguates the key.
   const folder = item.identity_cwd || item.folder || "";
   if (folder) {
     return "";
@@ -933,12 +929,11 @@ export async function captureSession(
         }
       }
 
-      const primaryPane = paneRecords["1"];
-      const customName = tab.named
-        ? tab.name
-        : (primaryPane?.label && !isIdleShell(primaryPane.label) && primaryPane.label !== "terminal"
-            ? primaryPane.label
-            : null);
+      // Only a genuinely renamed tab is user-owned. Storing the pane label
+      // here leaked volatile OMP titles into session files, which fed the
+      // duplicate-space key bug; the label already lives in
+      // paneRecords, so nothing is lost.
+      const customName = tab.named ? tab.name : null;
 
       tabs.push({
         id: tab.id,
