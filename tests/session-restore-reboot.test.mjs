@@ -232,7 +232,7 @@ test("reboot: every OMP pane is relaunched exactly once and no early capture rep
   const midTick = await captureSession(host.spaces(), host.panes(), host.terminals(), null, []);
   assert.deepEqual(
     decideSessionSave({ capture: midTick, lastGood: loaded, restoring: false, graceUntil, now: Date.now() }),
-    { save: false, reason: "degraded-during-grace" },
+    { save: false, reason: "degraded-during-grace", agentLost: true },
   );
   assert.equal(fs.readFileSync(sessionFile, "utf8"), diskBeforeStartup);
 

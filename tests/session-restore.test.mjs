@@ -2131,7 +2131,7 @@ test("decideSessionSave holds a capture that kept the panes but lost an agent, t
 
   assert.deepEqual(
     decideSessionSave({ capture: lost, lastGood: before, restoring: false, graceUntil, now }),
-    { save: false, reason: "agent-lost" },
+    { save: false, reason: "agent-lost", agentLost: true },
   );
   assert.deepEqual(
     decideSessionSave({
@@ -2142,7 +2142,7 @@ test("decideSessionSave holds a capture that kept the panes but lost an agent, t
       now: now + AGENT_LOSS_HOLD_MS,
       agentLossSince: now,
     }),
-    { save: true, reason: "agent-lost-settled" },
+    { save: true, reason: "agent-lost-settled", agentLost: true },
   );
   // Same agent count but a pane closed is the user's call and saves at once.
   const closed = { workspaces: [{ id: "w", tabs: [{ id: "t", panes: {} }] }] };
