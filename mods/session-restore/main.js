@@ -309,13 +309,20 @@ export class SessionRestore extends View {
         restoring: this.restoring,
         graceUntil: this.graceUntil,
         now: Date.now(),
+        agentLossSince: this.agentLossSince,
       });
       if (!decision.save) {
+        // A capture that kept the panes but lost an agent is held for a
+        // bounded time; remember when the loss started so the hold ends.
+        if (decision.reason === "agent-lost" || decision.reason === "degraded-during-grace") {
+          if (typeof this.agentLossSince !== "number") this.agentLossSince = Date.now();
+        }
         this.status = `Save held: ${decision.reason}`;
         this.diag.heldSave = decision.reason;
         this.flushDiagnostics();
         return;
       }
+      this.agentLossSince = null;
       const writeSnapshot = isFinalShutdown || (this.tickCount % SNAPSHOT_FILE_TICKS === 0);
       await saveSession(session, writeSnapshot);
 

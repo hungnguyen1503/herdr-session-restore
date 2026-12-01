@@ -30,6 +30,9 @@ import {
   setRestoreMarker,
   clearRestoreMarker,
   applySessionRestore,
+  decideSessionSave,
+  countAgentPanes,
+  AGENT_LOSS_HOLD_MS,
   recordRestoreState,
   RESTORE_MARKER_SHARED_KEY,
   RESTORE_MARKER_FILENAME,
@@ -1973,4 +1976,178 @@ test("final-shutdown capture keeps a pane's OMP agent after its process exited; 
   });
   assert.equal(tick.workspaces[0].tabs[0].panes["1"].agent, null);
   assert.equal(tick.workspaces[0].tabs[0].panes["1"].agent_session, null);
+});
+
+// --- Power cycle: space survives, the agent inside it does not ---
+
+test("power cycle: a name-matched live shell tab with a saved agent argv is relaunched, not skipped", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-relaunch-dead-agent-${Date.now()}`);
+  const markerFile = path.join(tmpBase, "session-restore-marker.json");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(async () => {
+    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
+    await clearRestoreMarker({ markerPath: markerFile });
+  });
+
+  const home = "C:/workspace/user/home";
+  const resume = "C:/Users/u/.omp/agent/sessions/-proj/2026-11-30T16-26-22-986Z_a.jsonl";
+  // Measured shape at 2026-12-01 07:22: the tab kept its user name and the
+  // pane came back as a bare `nu` shell with argv [] and no agent.
+  const liveSpaces = [
+    {
+      id: "s1",
+      custom_name: "chief",
+      folder: home,
+      machine: null,
+      tabs: [{ id: "t1", index: 0, name: "oh-my-pi", named: true }],
+    },
+  ];
+  const livePanes = [{ pane: "p1", tab: "t1", cwd: home, terminal: "term-1", program: { name: "nu" } }];
+  const liveTerminals = [{ address: "term-1", foreground: { name: "nu.exe" }, status: { state: "idle" } }];
+  const { commands, env } = chiefEnv(liveSpaces, livePanes, liveTerminals);
+  env.markerPath = markerFile;
+
+  const session = chiefSession([{ name: "oh-my-pi", argv: ["omp", "--restore", resume] }]);
+  const result = await applySessionRestore(session, env);
+
+  assert.equal(result.success, true);
+  const tabNews = commands.filter((c) => c.cmd === "tab.new");
+  assert.equal(tabNews.length, 1, "the dead agent must be relaunched");
+  assert.equal(tabNews[0].args.space, "s1");
+  assert.deepEqual(tabNews[0].args.argv, ["omp", "--restore", resume]);
+  assert.equal(tabNews[0].args.name, "oh-my-pi");
+  assert.equal(
+    commands.filter((c) => c.cmd === "tab.close").length,
+    0,
+    "a shell tab whose scrollback is unknown is never closed",
+  );
+});
+
+test("power cycle: a folder-matched live shell tab with a saved agent argv is relaunched", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-relaunch-dead-agent-folder-${Date.now()}`);
+  const markerFile = path.join(tmpBase, "session-restore-marker.json");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(async () => {
+    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
+    await clearRestoreMarker({ markerPath: markerFile });
+  });
+
+  const home = "C:/workspace/user/home";
+  const resume = "C:/Users/u/.omp/agent/sessions/-proj/2026-11-30T16-26-22-986Z_a.jsonl";
+  const liveSpaces = [
+    {
+      id: "s1",
+      custom_name: "chief",
+      folder: home,
+      machine: null,
+      tabs: [{ id: "t1", index: 0, name: "~\\hungquangnguyen", named: false }],
+    },
+  ];
+  const livePanes = [{ pane: "p1", tab: "t1", cwd: home, terminal: "term-1", program: { name: "nu" } }];
+  const liveTerminals = [{ address: "term-1", foreground: { name: "nu.exe" }, status: { state: "idle" } }];
+  const { commands, env } = chiefEnv(liveSpaces, livePanes, liveTerminals);
+  env.markerPath = markerFile;
+
+  const session = chiefSession([{ name: null, label: "π > bunny-chief-of-staff", argv: ["omp", "--restore", resume] }]);
+  const result = await applySessionRestore(session, env);
+
+  assert.equal(result.success, true);
+  const tabNews = commands.filter((c) => c.cmd === "tab.new");
+  assert.equal(tabNews.length, 1, "a churned shell title must still relaunch the dead agent");
+  assert.deepEqual(tabNews[0].args.argv, ["omp", "--restore", resume]);
+});
+
+test("power cycle: marker honours the applied session but still restores when every agent died", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-gate-dead-agents-${Date.now()}`);
+  const markerFile = path.join(tmpBase, "session-restore-marker.json");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(async () => {
+    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
+    await clearRestoreMarker({ markerPath: markerFile });
+  });
+
+  const home = "C:/workspace/user/home";
+  const resume = "C:/Users/u/.omp/agent/sessions/-proj/2026-11-30T16-26-22-986Z_a.jsonl";
+  const ts = 1796079140382;
+  const session = {
+    version: 3,
+    timestamp: ts,
+    workspaces: [
+      {
+        id: "spcc",
+        custom_name: "chief",
+        identity_cwd: home,
+        machine: null,
+        tabs: [{ id: "tb4", custom_name: "oh-my-pi", panes: { "1": { id: "p1", cwd: home, agent: "omp", argv: ["omp", "--restore", resume] } } }],
+      },
+    ],
+  };
+  assert.equal(countAgentPanes(session), 1);
+  await setRestoreMarker(ts, { markerPath: markerFile, appliedWorkspaces: 1 });
+
+  const liveSpaces = [{ id: "spcc", custom_name: "chief", folder: home, machine: null, tabs: [{ id: "tb4", name: "oh-my-pi", named: true }] }];
+  const deadPanes = [{ pane: "p1", tab: "tb4", cwd: home, terminal: "t1", program: { name: "nu" } }];
+  const deadTerminals = [{ address: "t1", foreground: { name: "nu.exe" }, status: { state: "idle" } }];
+
+  // Spaces all survived, so the old space-only check called this "applied".
+  assert.equal(
+    await isRestoreNeeded(session, { markerPath: markerFile, spaces: () => liveSpaces }),
+    false,
+  );
+  // The live pane view shows no agent anywhere: restore must run again.
+  assert.equal(
+    await isRestoreNeeded(session, {
+      markerPath: markerFile,
+      spaces: () => liveSpaces,
+      panes: () => deadPanes,
+      terminals: () => deadTerminals,
+      agents: () => [],
+    }),
+    true,
+  );
+  // The agent came back: the marker stands.
+  assert.equal(
+    await isRestoreNeeded(session, {
+      markerPath: markerFile,
+      spaces: () => liveSpaces,
+      panes: () => [{ pane: "p1", tab: "tb4", cwd: home, terminal: "t1" }],
+      terminals: () => [{ address: "t1", foreground: { name: "omp.exe" } }],
+      agents: () => [],
+    }),
+    false,
+  );
+});
+
+test("decideSessionSave holds a capture that kept the panes but lost an agent, then releases it", () => {
+  const resume = "C:/s/01a229f3.jsonl";
+  const before = {
+    workspaces: [{ id: "w", tabs: [{ id: "t", panes: { "1": { agent: "omp", agent_session: { value: resume } } } }] }],
+  };
+  const lost = {
+    workspaces: [{ id: "w", tabs: [{ id: "t", panes: { "1": { agent: null, agent_session: null } } }] }],
+  };
+  const now = 1000000;
+  const graceUntil = now - 1; // grace long over: this is the crash signature
+
+  assert.deepEqual(
+    decideSessionSave({ capture: lost, lastGood: before, restoring: false, graceUntil, now }),
+    { save: false, reason: "agent-lost" },
+  );
+  assert.deepEqual(
+    decideSessionSave({
+      capture: lost,
+      lastGood: before,
+      restoring: false,
+      graceUntil,
+      now: now + AGENT_LOSS_HOLD_MS,
+      agentLossSince: now,
+    }),
+    { save: true, reason: "agent-lost-settled" },
+  );
+  // Same agent count but a pane closed is the user's call and saves at once.
+  const closed = { workspaces: [{ id: "w", tabs: [{ id: "t", panes: {} }] }] };
+  assert.equal(
+    decideSessionSave({ capture: closed, lastGood: before, restoring: false, graceUntil, now }).save,
+    true,
+  );
 });

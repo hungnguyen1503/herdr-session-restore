@@ -1031,24 +1031,91 @@ export function countSessionPanes(session) {
 }
 
 /**
+ * Counts the panes of a saved session that are supposed to run an agent.
+ * A pane counts even when its agent_session is missing, because the
+ * relaunch argv ("omp", "agy") is still enough to bring it back.
+ *
+ * @param {object|null} session
+ * @returns {number}
+ */
+export function countAgentPanes(session) {
+  let agents = 0;
+  for (const ws of session?.workspaces || []) {
+    for (const tab of ws?.tabs || []) {
+      for (const rec of Object.values(tab?.panes || {})) {
+        const prog = rec?.agent === "omp" || rec?.agent === "antigravity"
+          ? rec.agent
+          : agentProgramFromArgv(rec?.argv);
+        if (prog) agents++;
+      }
+    }
+  }
+  return agents;
+}
+
+/**
+ * Counts the live panes that currently run an agent program.
+ *
+ * @param {{ panes?: any[], terminals?: any[], agents?: any[] }} context
+ * @returns {number}
+ */
+export function countLiveAgents(context = {}) {
+  const panesList = Array.isArray(context.panes) ? context.panes : [];
+  const termList = Array.isArray(context.terminals) ? context.terminals : [];
+  const agentList = Array.isArray(context.agents) ? context.agents : [];
+  let agents = 0;
+  for (const p of panesList) {
+    const term = p?.terminal ? termList.find((t) => t.address === p.terminal) : null;
+    const ag = p?.terminal ? agentList.find((a) => a.address === p.terminal) : null;
+    if (agentProgramFromDetected(detectAgent(p, term, ag))) agents++;
+  }
+  return agents;
+}
+
+/**
  * Decides whether a capture may replace the last good save.
  * - While a restore is pending nothing is saved: the host is empty or half-built.
  * - Within the grace window after a restore, a capture with fewer panes or agent
  *   sessions than the last good save is held: restored panes launch after the
  *   restore returns, so an early capture sees shells.
- * - Otherwise every capture saves, so a closed pane is persisted.
+ * - After the grace window the same reduction is still held when every pane
+ *   survived: an agent that died inside a pane that is still there is a crash or
+ *   a power cycle, not a user closing work, and the saved resume paths are the
+ *   only record the mod can restore from. Panes that went away are deliberate,
+ *   so that capture saves and the close persists.
+ * - That hold is bounded: once the loss has stood for agentLossHoldMs the capture
+ *   saves anyway, so a pane the user really did reduce to a shell cannot pin a
+ *   stale session forever.
  *
- * @param {{ capture: object, lastGood: object|null, restoring: boolean, graceUntil: number, now: number }} input
+ * @param {{ capture: object, lastGood: object|null, restoring: boolean, graceUntil: number, now: number, agentLossSince?: number|null, agentLossHoldMs?: number }} input
  * @returns {{ save: boolean, reason: string }}
  */
-export function decideSessionSave({ capture, lastGood, restoring, graceUntil, now }) {
+export function decideSessionSave({
+  capture,
+  lastGood,
+  restoring,
+  graceUntil,
+  now,
+  agentLossSince = null,
+  agentLossHoldMs = AGENT_LOSS_HOLD_MS,
+}) {
   if (restoring) return { save: false, reason: "restore-pending" };
-  if (!lastGood || now >= graceUntil) return { save: true, reason: "settled" };
+  if (!lastGood) return { save: true, reason: "settled" };
   const next = countSessionPanes(capture);
   const prev = countSessionPanes(lastGood);
-  if (next.panes < prev.panes || next.agentSessions < prev.agentSessions) {
-    return { save: false, reason: "degraded-during-grace" };
+  const panesSurvived = next.panes >= prev.panes;
+  if (next.agentSessions < prev.agentSessions && panesSurvived) {
+    const since = typeof agentLossSince === "number" ? agentLossSince : now;
+    if (now - since < agentLossHoldMs) {
+      return {
+        save: false,
+        reason: now >= graceUntil ? "agent-lost" : "degraded-during-grace",
+      };
+    }
+    return { save: true, reason: "agent-lost-settled" };
   }
+  if (now >= graceUntil) return { save: true, reason: "settled" };
+  if (next.panes < prev.panes) return { save: false, reason: "degraded-during-grace" };
   return { save: true, reason: "grace-ok" };
 }
 
@@ -1248,6 +1315,9 @@ export function reconcileSessionWithSnapshot(session, snapshot) {
 export const RESTORE_MARKER_SHARED_KEY = "session-restore:marker";
 export const RESTORE_MARKER_FILENAME = "session-restore-marker.json";
 export const RESTORE_STATE_SHARED_KEY = "session-restore:state";
+// How long a capture that kept every pane but lost an agent's session is held
+// before it is written anyway (crash, power cycle, or a real close to a shell).
+export const AGENT_LOSS_HOLD_MS = 15 * 60 * 1000;
 
 let lastRestoreStateJson = "";
 
@@ -1507,6 +1577,29 @@ export async function isRestoreNeeded(session, options = {}) {
           if (savedCount > liveCount) return true;
         }
       }
+      // Fix 3: a power cycle keeps every space, tab, and pane id while killing
+      // the agent processes inside them (measured live 2026-12-01 07:20: five
+      // live spaces, four applied workspaces, every agent gone). Counting
+      // spaces alone therefore called that host "restored" and the saved
+      // omp --resume paths were never replayed. Retry only on TOTAL agent
+      // loss, the signature of a reboot: a partial loss is the user closing
+      // one agent on purpose and must not re-open it every startup.
+      if (typeof options.panes === "function") {
+        const wanted = countAgentPanes(session);
+        if (wanted > 0) {
+          let liveAgents = null;
+          try {
+            liveAgents = countLiveAgents({
+              panes: options.panes(),
+              terminals: typeof options.terminals === "function" ? options.terminals() : [],
+              agents: typeof options.agents === "function" ? options.agents() : [],
+            });
+          } catch {
+            liveAgents = null;
+          }
+          if (liveAgents === 0) return true;
+        }
+      }
       return false;
     }
   }
@@ -1655,26 +1748,37 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
       ? agentList.find((a) => a.address === p.terminal) || null
       : null;
     const agent = detectAgent(p, term, ag);
+    // A live tab counts as a plain shell only when its foreground or program
+    // is a known shell binary: that is the shape a power cycle leaves behind
+    // when the agent process died inside a surviving tab (measured live:
+    // the tab kept its user name and the pane came back as `nu`).
+    const shellName =
+      term?.foreground?.name || p?.program?.name || term?.program?.name || p?.app;
     return {
       idx,
       tab,
       name: tabNameId((tab.named && tab.name) || tab.custom_name),
       folder: tabFolderId(p?.cwd),
       agent: agentProgramFromDetected(agent),
+      isShell: !agentProgramFromDetected(agent) && isIdleShell(shellName),
     };
   });
 
   const usedSaved = new Set();
   const usedLive = new Set();
 
-  // Round 1: exact name identity both sides.
+  // Round 1: exact name identity both sides. When several live tabs carry the
+  // same name (an agent tab plus the shell tab it degraded into, see Round 3),
+  // prefer the one whose agent class matches the saved tab.
   for (const s of saved) {
     if (!s.name) continue;
-    const hit = live.find((lt) => !usedLive.has(lt.idx) && lt.name === s.name);
-    if (hit) {
-      usedSaved.add(s.idx);
-      usedLive.add(hit.idx);
-    }
+    const named = live.filter((lt) => !usedLive.has(lt.idx) && lt.name === s.name);
+    if (named.length === 0) continue;
+    const hit =
+      named.find((lt) => (s.agent ? lt.agent === s.agent : !lt.agent)) || named[0];
+    usedSaved.add(s.idx);
+    usedLive.add(hit.idx);
+    if (s.agent && !hit.agent && hit.isShell) s.needsRelaunch = hit;
   }
 
   // Reserve the live FIRST tab for the idle-replace dance when the saved
@@ -1718,6 +1822,8 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
           (lt) =>
             lt.agent === s.agent &&
             !(lt.folder && s.folder && lt.folder !== s.folder && !(underRoot(s.folder) && underRoot(lt.folder))),
+          // A bare shell at the saved folder is the tab the agent died in.
+          (lt) => !lt.agent && lt.isShell && lt.folder && s.folder && lt.folder === s.folder,
           isOpaque,
         ]
       : [(lt) => !lt.agent && lt.folder && s.folder && lt.folder === s.folder, isOpaque];
@@ -1729,11 +1835,74 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
     if (hit) {
       usedSaved.add(s.idx);
       usedLive.add(hit.idx);
+      if (s.agent && !hit.agent && hit.isShell) s.needsRelaunch = hit;
     }
   }
 
   let created = 0;
   let closedIdle = false;
+
+  // Round 3: a saved agent tab whose only live match is a BARE SHELL tab.
+  // A power cycle keeps the tab's user name but kills the agent inside it
+  // (measured live 2026-12-01 07:22: tab 'oh-my-pi' survived as `nu` with
+  // argv []). Round 1 pairs the two by name, which used to count as
+  // "already restored" and skip the tab entirely, so no omp --resume was
+  // ever issued and the workspace came back empty. The host cannot restart
+  // a program inside an existing terminal, so start the agent again in a
+  // new tab; the shell tab is only closed when it is provably pristine
+  // (never when it may still hold the user's scrollback).
+  for (const s of saved) {
+    const dead = s.needsRelaunch;
+    if (!dead) continue;
+    const primary = firstPaneOf(s.tab);
+    const tabFolder = primary?.cwd || ws.identity_cwd || undefined;
+    const tabTitle =
+      s.tab?.custom_name ||
+      (primary?.label && !isIdleShell(primary.label) && primary.label !== "terminal"
+        ? primary.label
+        : undefined);
+    try {
+      runCmd("tab.new", {
+        folder: tabFolder,
+        name: tabTitle || undefined,
+        argv: s.argv || undefined,
+        space: space.id,
+      });
+      created++;
+    } catch (err) {
+      console.warn("session-restore: relaunching a dead agent tab failed", err);
+      continue;
+    }
+    if (dead.tab && isPristineIdleTab(dead.tab, panesList, termList, agentList)) {
+      try {
+        runCmd("tab.close", { id: dead.tab.id, confirmed: true });
+        closedIdle = true;
+      } catch (err) {
+        console.warn("session-restore: closing the dead agent tab failed", err);
+      }
+    }
+    const relFolder = primary?.cwd || tabFolder;
+    for (let pIdx = 1; pIdx < s.keys.length; pIdx++) {
+      const extraPane = s.tab.panes[s.keys[pIdx]];
+      const extraFolder = extraPane?.cwd || relFolder;
+      const extraArgv = resolvePaneArgv(extraPane);
+      try {
+        runCmd("terminal.open", {
+          folder: extraFolder,
+          argv: extraArgv,
+          place: "right",
+          name: extraPane?.label || undefined,
+        });
+      } catch {
+        try {
+          runCmd("pane.split", { direction: "right", argv: extraArgv });
+        } catch (err) {
+          console.warn("session-restore: pane.split during relaunch failed", err);
+        }
+      }
+    }
+  }
+
   for (const s of saved) {
     if (usedSaved.has(s.idx)) continue;
     if (created >= tabs.length) break; // cap: never exceed the saved tab count

@@ -1,6 +1,6 @@
 // Storage layer for session persistence and snapshots.
 
-import { appHome, home, readTextFile, writeTextFile, exec, window, shared, setShared, checking, spaces } from "herdr";
+import { appHome, home, readTextFile, writeTextFile, exec, window, shared, setShared, checking, spaces, panes, terminals, agents } from "herdr";
 import {
   isValidSession,
   isIdleShell,
@@ -53,6 +53,18 @@ function hostMarkerDefaults() {
       }
     };
   }
+  // Fix 3 support: a power cycle keeps every space while killing the agents
+  // inside them, so the marker check also needs the live pane view.
+  const safeList = (fn) => () => {
+    try {
+      return typeof fn === "function" ? fn() : [];
+    } catch {
+      return [];
+    }
+  };
+  defaults.panes = safeList(panes);
+  defaults.terminals = safeList(terminals);
+  defaults.agents = safeList(agents);
   return defaults;
 }
 

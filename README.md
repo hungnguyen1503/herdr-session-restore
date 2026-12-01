@@ -159,6 +159,7 @@ node --test tests/session-restore.test.mjs
 
 - **Duplicate workspaces after a layout reload.** The deployed copy predates the restore-marker fix. Re-copy `mods/session-restore` into `~/.config/herdr-app/mods/` and restart; `session-restore-marker.json` in the app home confirms the marker is active.
 - **`agent_session` missing or labels downgraded to `nu` in `session.json`.** Expected — the host rewrites the file after agents die on shutdown. The mod heals the record from the newest snapshot under `session-snapshots/` on next startup; keep the mod installed for recovery to happen.
+- **Agents gone after a suspend or power cycle.** The app keeps every space, tab, and pane across a power cycle but the agent processes inside them die, so the live tabs come back as bare shells. Restore relaunches those tabs from the saved `argv`; the marker no longer counts "every space is still here" as "already restored".
 - **Agents do not resume.** Check that `~/.omp/agent/sessions/<slug>/` contains the session `.jsonl` recorded in `argv`; a session file deleted out from under the record cannot be restored and the pane relaunches as a bare shell workspace instead.
 - **The mod never loads.** `place: "none"` means no automatic slot: the layout sink block must exist in `~/.config/herdr-app/layouts/Customized.json`, and the block is lost if the layout file is regenerated.
 - **Initial shell stays open after restore.** By design — the workspace was touched (turn count, scrollback or extra spaces) and is preserved; restored sessions open beside it.
