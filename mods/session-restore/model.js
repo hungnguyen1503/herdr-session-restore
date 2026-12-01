@@ -1110,9 +1110,10 @@ export function decideSessionSave({
       return {
         save: false,
         reason: now >= graceUntil ? "agent-lost" : "degraded-during-grace",
+        agentLost: true,
       };
     }
-    return { save: true, reason: "agent-lost-settled" };
+    return { save: true, reason: "agent-lost-settled", agentLost: true };
   }
   if (now >= graceUntil) return { save: true, reason: "settled" };
   if (next.panes < prev.panes) return { save: false, reason: "degraded-during-grace" };
@@ -1854,6 +1855,10 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
   for (const s of saved) {
     const dead = s.needsRelaunch;
     if (!dead) continue;
+    // Repeat-boot guard: a live tab count beyond the saved set means an
+    // earlier boot already seeded the replacement (and omp failed to stay
+    // up). Retrying would append one more shell every boot.
+    if (liveTabs.length > tabs.length) continue;
     const primary = firstPaneOf(s.tab);
     const tabFolder = primary?.cwd || ws.identity_cwd || undefined;
     const tabTitle =

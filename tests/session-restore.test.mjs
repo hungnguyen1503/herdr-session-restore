@@ -2151,3 +2151,109 @@ test("decideSessionSave holds a capture that kept the panes but lost an agent, t
     true,
   );
 });
+
+test("power cycle: the first tab's dead agent is relaunched exactly once, never twice", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-relaunch-idx0-${Date.now()}`);
+  const markerFile = path.join(tmpBase, "session-restore-marker.json");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(async () => {
+    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
+    await clearRestoreMarker({ markerPath: markerFile });
+  });
+
+  const home = "C:/workspace/user/home";
+  const resume = "C:/Users/u/.omp/agent/sessions/-proj/2026-11-30T16-26-22-986Z_a.jsonl";
+  // The pending agent-bearing tab is saved[0], so BOTH the idle-replace
+  // reservation and the relaunch pass can see it. It must fire once.
+  const liveSpaces = [
+    {
+      id: "s1",
+      custom_name: "chief",
+      folder: home,
+      machine: null,
+      tabs: [{ id: "t1", index: 0, name: "oh-my-pi", named: true }],
+    },
+  ];
+  const livePanes = [{ pane: "p1", tab: "t1", cwd: home, terminal: "term-1", program: { name: "nu" } }];
+  const liveTerminals = [
+    { address: "term-1", foreground: { name: "nu.exe" }, turn: 0, scroll: { total: 0 }, status: { state: "idle" } },
+  ];
+  const { commands, env } = chiefEnv(liveSpaces, livePanes, liveTerminals);
+  env.markerPath = markerFile;
+
+  const session = chiefSession([{ name: "oh-my-pi", argv: ["omp", "--restore", resume] }]);
+  const result = await applySessionRestore(session, env);
+
+  assert.equal(result.tabsRestored, 1, "one relaunch, counted once");
+  const tabNews = commands.filter((c) => c.cmd === "tab.new");
+  assert.equal(tabNews.length, 1, "the pair is claimed by exactly one branch");
+  assert.deepEqual(tabNews[0].args.argv, ["omp", "--restore", resume]);
+  const order = commands.map((c) => c.cmd);
+  assert.ok(
+    order.lastIndexOf("tab.new") <= (order.indexOf("tab.close") === -1 ? Infinity : order.indexOf("tab.close")),
+    "the replacement exists before any close",
+  );
+});
+
+test("decideSessionSave: a pane drop inside grace does not arm the agent-loss clock", () => {
+  const resume = "C:/s/01a229f3.jsonl";
+  const before = {
+    workspaces: [{ id: "w", tabs: [{ id: "t", panes: {
+      "1": { agent: "omp", agent_session: { value: resume } },
+      "2": { agent: null, agent_session: null },
+    } }] }],
+  };
+  // User closes a shell pane inside the grace window: panes drop, agents do not.
+  const paneDrop = {
+    workspaces: [{ id: "w", tabs: [{ id: "t", panes: { "1": { agent: "omp", agent_session: { value: resume } } } }] }],
+  };
+  const now = 1000000;
+  const graceUntil = now + 120000;
+  const drop = decideSessionSave({ capture: paneDrop, lastGood: before, restoring: false, graceUntil, now });
+  assert.deepEqual(drop, { save: false, reason: "degraded-during-grace" });
+  assert.equal(drop.agentLost, undefined, "a pane drop must not be reported as agent loss");
+});
+
+test("power cycle: a second boot that already seeded the replacement does not append another", async (t) => {
+  const tmpBase = path.join(process.cwd(), ".tmp", `test-relaunch-repeat-boot-${Date.now()}`);
+  const markerFile = path.join(tmpBase, "session-restore-marker.json");
+  fs.mkdirSync(tmpBase, { recursive: true });
+  t.after(async () => {
+    try { fs.rmSync(tmpBase, { recursive: true, force: true }); } catch {}
+    await clearRestoreMarker({ markerPath: markerFile });
+  });
+
+  const home = "C:/workspace/user/home";
+  const resume = "C:/Users/u/.omp/agent/sessions/-proj/2026-11-30T16-26-22-986Z_a.jsonl";
+  // Second boot after a failed omp start: the previous attempt's tab.new
+  // shell is still there beside the husk, so the space is over the saved cap.
+  const liveSpaces = [
+    {
+      id: "s1",
+      custom_name: "chief",
+      folder: home,
+      machine: null,
+      tabs: [
+        { id: "t1", index: 0, name: "oh-my-pi", named: true },
+        { id: "t2", index: 1, name: "oh-my-pi", named: true },
+      ],
+    },
+  ];
+  const livePanes = [
+    { pane: "p1", tab: "t1", cwd: home, terminal: "term-1", program: { name: "nu" } },
+    { pane: "p2", tab: "t2", cwd: home, terminal: "term-2", program: { name: "nu" } },
+  ];
+  const liveTerminals = [
+    { address: "term-1", foreground: { name: "nu.exe" }, status: { state: "idle" } },
+    { address: "term-2", foreground: { name: "nu.exe" }, status: { state: "idle" } },
+  ];
+  const { commands, env } = chiefEnv(liveSpaces, livePanes, liveTerminals);
+  env.markerPath = markerFile;
+
+  const session = chiefSession([{ name: "oh-my-pi", argv: ["omp", "--restore", resume] }]);
+  const result = await applySessionRestore(session, env);
+
+  assert.equal(result.success, true);
+  assert.equal(commands.filter((c) => c.cmd === "tab.new").length, 0, "no shell pile-up across boots");
+  assert.equal(result.tabsRestored, 0);
+});

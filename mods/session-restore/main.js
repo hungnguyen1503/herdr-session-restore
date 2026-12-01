@@ -313,9 +313,11 @@ export class SessionRestore extends View {
       });
       if (!decision.save) {
         // A capture that kept the panes but lost an agent is held for a
-        // bounded time; remember when the loss started so the hold ends.
-        if (decision.reason === "agent-lost" || decision.reason === "degraded-during-grace") {
-          if (typeof this.agentLossSince !== "number") this.agentLossSince = Date.now();
+        // bounded time; remember when the loss started so the hold ends. A
+        // pane drop inside the grace window is NOT agent loss and must not
+        // start that clock, or a later real loss would expire instantly.
+        if (decision.agentLost && typeof this.agentLossSince !== "number") {
+          this.agentLossSince = Date.now();
         }
         this.status = `Save held: ${decision.reason}`;
         this.diag.heldSave = decision.reason;
