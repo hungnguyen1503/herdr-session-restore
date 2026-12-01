@@ -411,6 +411,18 @@ test("reconcileSessionWithSnapshot restores stripped agent state after app rewri
         ],
       },
     ],
+    workers: [{
+      parent_session: sessionPath,
+      agent: "omp",
+      agent_session: {
+        source: "herdr:omp",
+        agent: "omp",
+        kind: "path",
+        value: "C:\\Users\\test\\.omp\\agent\\sessions\\worker.jsonl",
+      },
+      argv: ["omp", "--restore", "C:\\Users\\test\\.omp\\agent\\sessions\\worker.jsonl"],
+      cwd: "C:\\Users\\test\\bunny-chief-of-staff",
+    }],
   };
 
   const healed = reconcileSessionWithSnapshot(degradedSession, snapshot);
@@ -425,10 +437,45 @@ test("reconcileSessionWithSnapshot restores stripped agent state after app rewri
     value: sessionPath,
   });
   assert.deepEqual(pane1.argv, ["omp", "--restore", sessionPath]);
+  assert.equal(healed.workers[0].parent_session, sessionPath);
+  assert.equal(healed.workers[0].agent_session.value, "C:\\Users\\test\\.omp\\agent\\sessions\\worker.jsonl");
   assert.equal(
     healed.workspaces[0].tabs[0].custom_name,
     "1 · PROMPT: Fix delegation prompt",
   );
+});
+
+test("snapshot workers recover an actual empty capture and merge by normalized session path", async () => {
+  const captured = await captureSession(
+    [{ id: "chief-space", folder: "C:/project", tabs: [{ id: "chief-tab", name: "chief" }] }],
+    [{ pane: "chief-pane", tab: "chief-tab", terminal: "chief-terminal", cwd: "C:/project" }],
+    [{ address: "chief-terminal", cwd: "C:/project", foreground: { name: "nu.exe", argv: ["nu.exe"] } }],
+  );
+  assert.deepEqual(captured.workers, []);
+
+  const makeWorker = (value, label) => ({
+    parent_session: "C:/sessions/chief.jsonl",
+    agent: "omp",
+    agent_session: { source: "herdr:omp", agent: "omp", kind: "path", value },
+    argv: ["omp", "--restore", value],
+    cwd: "C:/project",
+    label,
+  });
+  const snapshotWorker = makeWorker("C:/sessions/worker.jsonl", "snapshot worker");
+  const recovered = reconcileSessionWithSnapshot(captured, {
+    ...captured,
+    workers: [snapshotWorker],
+  });
+  assert.deepEqual(recovered.workers, [snapshotWorker]);
+
+  const primaryWorker = makeWorker("C:\\Sessions\\Worker.jsonl", "primary worker");
+  const duplicateSnapshotWorker = makeWorker("c:/sessions/worker.jsonl", "stale snapshot worker");
+  const additionalSnapshotWorker = makeWorker("C:/sessions/worker-2.jsonl", "second worker");
+  const merged = reconcileSessionWithSnapshot(
+    { ...captured, workers: [primaryWorker] },
+    { ...captured, workers: [duplicateSnapshotWorker, additionalSnapshotWorker] },
+  );
+  assert.deepEqual(merged.workers, [primaryWorker, additionalSnapshotWorker]);
 });
 
 test("reconcileSessionWithSnapshot handles missing or empty sessions gracefully", () => {
@@ -1325,6 +1372,46 @@ test("captureSession never hands the same OMP session file to two panes", async 
   assert.deepEqual(argvs[2], ["omp"], "The pane with no remaining candidate launches bare omp");
 });
 
+test("captureSession keeps background workers linked to the correct chief session", async () => {
+  const chiefs = [
+    { id: "chief-a", path: "C:/sessions/chief-a.jsonl", worker: "C:/sessions/worker-a.jsonl" },
+    { id: "chief-b", path: "C:/sessions/chief-b.jsonl", worker: "C:/sessions/worker-b.jsonl" },
+  ];
+  const spaces = chiefs.map((chief, i) => ({
+    id: `space-${i}`,
+    custom_name: `chief-${i}`,
+    folder: "C:/project",
+    tabs: [{ id: `tab-${i}`, name: `chief-${i}` }],
+  }));
+  const panes = chiefs.map((chief, i) => ({
+    pane: `pane-${i}`,
+    tab: `tab-${i}`,
+    terminal: chief.id,
+    cwd: "C:/project",
+  }));
+  const terminals = chiefs.flatMap((chief) => [
+    {
+      address: chief.id,
+      foreground: { name: "omp.exe", argv: ["omp", "--resume", chief.path] },
+    },
+    {
+      address: `worker-${chief.id}`,
+      parent: chief.id,
+      cwd: "C:/project",
+      foreground: { name: "omp.exe", argv: ["omp", "--resume", chief.worker] },
+    },
+  ]);
+
+  const session = await captureSession(spaces, panes, terminals);
+  assert.deepEqual(
+    session.workers.map(({ parent_session, agent_session }) => [
+      parent_session,
+      agent_session.value,
+    ]),
+    chiefs.map(({ path, worker }) => [path, worker]),
+  );
+});
+
 test("setRestoreMarker persists through injected host storage APIs and getRestoreMarker reads them back", async () => {
   // Model.js cannot import herdr, so the host storage APIs arrive through
   // options (storage.js injects them). Verify that seam directly.
@@ -1350,18 +1437,26 @@ test("setRestoreMarker persists through injected host storage APIs and getRestor
   };
 
   const sessionTimestamp = 1732953000000;
-  const marker = await setRestoreMarker(sessionTimestamp, opts);
+  const marker = await setRestoreMarker(sessionTimestamp, { ...opts, appliedWorkers: 2 });
   assert.equal(marker.appliedTimestamp, sessionTimestamp);
+  assert.equal(marker.appliedWorkers, 2);
 
   const expectedPath = `${fakeHome}/${RESTORE_MARKER_FILENAME}`;
   assert.equal(writes.length, 1, "Marker file must be written once through the host API");
   assert.equal(writes[0].path, expectedPath);
   assert.equal(JSON.parse(writes[0].text).sessionTimestamp, sessionTimestamp);
   assert.equal(sharedStore[RESTORE_MARKER_SHARED_KEY].appliedTimestamp, sessionTimestamp);
+  // main.js rewrites this same-timestamp marker with workspace data only.
+  const rewritten = await setRestoreMarker(sessionTimestamp, { ...opts, appliedWorkspaces: 2 });
+  assert.equal(rewritten.appliedWorkers, 2);
+  assert.equal(writes.length, 2);
+  assert.equal(JSON.parse(writes[1].text).appliedWorkers, 2);
+  assert.equal(sharedStore[RESTORE_MARKER_SHARED_KEY].appliedWorkers, 2);
 
   // Read back through the same injected seam.
   const reread = await getRestoreMarker(opts);
   assert.equal(reread.appliedTimestamp, sessionTimestamp);
+  assert.equal(reread.appliedWorkers, 2);
 
   // After a host restart the shared store hands back the serialized string.
   const viaString = await getRestoreMarker({
@@ -1380,8 +1475,8 @@ test("setRestoreMarker persists through injected host storage APIs and getRestor
   // get a "null" payload which the reader rejects.
   await clearRestoreMarker(opts);
   assert.equal(sharedStore[RESTORE_MARKER_SHARED_KEY], null);
-  assert.equal(writes.length, 2);
-  assert.equal(writes[1].text, "null");
+  assert.equal(writes.length, 3);
+  assert.equal(writes[2].text, "null");
   assert.equal(await getRestoreMarker(opts), null);
   assert.equal(await isRestoreNeeded(session, opts), true, "No ambient checking() may suppress the marker write");
 });

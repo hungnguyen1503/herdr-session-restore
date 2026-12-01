@@ -5,6 +5,7 @@ import {
   isValidSession,
   isIdleShell,
   dedupeWorkspaces,
+  reconcileSessionWithSnapshot,
   getRestoreMarker as modelGetRestoreMarker,
   setRestoreMarker as modelSetRestoreMarker,
   clearRestoreMarker as modelClearRestoreMarker,
@@ -21,6 +22,7 @@ export {
   clearSessionDiscoveryCache,
   getWorkspaceKey,
   dedupeWorkspaces,
+  reconcileSessionWithSnapshot,
   RESTORE_MARKER_SHARED_KEY,
   RESTORE_MARKER_FILENAME,
   RESTORE_STATE_SHARED_KEY,
@@ -210,107 +212,6 @@ export async function listSnapshots(dir) {
   return [];
 }
 
-/**
- * Reconcile a session object with the latest snapshot, restoring missing agent sessions
- * or labels overwritten by app shutdown.
- *
- * @param {object} session
- * @param {object} snapshot
- * @returns {object} Reconciled session
- */
-export function reconcileSessionWithSnapshot(session, snapshot) {
-  if (!session || !Array.isArray(session.workspaces) || session.workspaces.length === 0) {
-    return snapshot;
-  }
-  if (!snapshot || !Array.isArray(snapshot.workspaces) || snapshot.workspaces.length === 0) {
-    return session;
-  }
-
-  const result = JSON.parse(JSON.stringify(session));
-
-  for (let wIdx = 0; wIdx < result.workspaces.length; wIdx++) {
-    const ws = result.workspaces[wIdx];
-    const snapWs =
-      snapshot.workspaces.find(s => s.id === ws.id) ||
-      snapshot.workspaces.find(
-        s =>
-          s.identity_cwd &&
-          ws.identity_cwd &&
-          normalizePath(s.identity_cwd) === normalizePath(ws.identity_cwd),
-      ) ||
-      snapshot.workspaces[wIdx];
-
-    if (!snapWs) continue;
-
-    if (!ws.custom_name && snapWs.custom_name) {
-      ws.custom_name = snapWs.custom_name;
-    }
-
-    const tabs = Array.isArray(ws.tabs) ? ws.tabs : [];
-    const snapTabs = Array.isArray(snapWs.tabs) ? snapWs.tabs : [];
-
-    for (let tIdx = 0; tIdx < tabs.length; tIdx++) {
-      const tab = tabs[tIdx];
-      const snapTab = snapTabs.find(t => t.id === tab.id) || snapTabs[tIdx];
-
-      if (!snapTab) continue;
-
-      if (
-        (!tab.custom_name || isIdleShell(tab.custom_name) || tab.custom_name.endsWith(" · nu")) &&
-        snapTab.custom_name &&
-        !isIdleShell(snapTab.custom_name) &&
-        !snapTab.custom_name.endsWith(" · nu")
-      ) {
-        tab.custom_name = snapTab.custom_name;
-      }
-
-      const panesObj = tab.panes || {};
-      const snapPanesObj = snapTab.panes || {};
-
-      for (const pKey of Object.keys(panesObj)) {
-        const p = panesObj[pKey];
-        const snapP = snapPanesObj[pKey];
-        if (!snapP) continue;
-
-        if (!p.agent_session && snapP.agent_session) {
-          p.agent_session = snapP.agent_session;
-        }
-
-        if (!p.agent && (snapP.agent || snapP.agent_session?.agent)) {
-          p.agent = snapP.agent || snapP.agent_session?.agent;
-        }
-
-        if (
-          (!p.label || isIdleShell(p.label) || p.label === "terminal") &&
-          snapP.label &&
-          !isIdleShell(snapP.label) &&
-          snapP.label !== "terminal"
-        ) {
-          p.label = snapP.label;
-        }
-
-        const isShellArgv =
-          !Array.isArray(p.argv) ||
-          p.argv.length === 0 ||
-          (p.argv.length === 1 && isIdleShell(p.argv[0]));
-
-        if (isShellArgv) {
-          if (Array.isArray(snapP.argv) && snapP.argv.length > 0) {
-            p.argv = snapP.argv;
-          } else if (p.agent_session?.agent === "omp" && p.agent_session?.value) {
-            p.argv = ["omp", "--restore", p.agent_session.value];
-          } else if (p.agent_session?.agent === "antigravity" || p.agent === "antigravity") {
-            p.argv = ["agy"];
-          } else if (p.agent === "omp") {
-            p.argv = ["omp"];
-          }
-        }
-      }
-    }
-  }
-
-  return result;
-}
 
 /**
  * Loads the newest valid snapshot from desktop and legacy snapshot folders.

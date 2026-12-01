@@ -824,6 +824,92 @@ function indexCarriedAgents(session) {
   }
   return index;
 }
+/**
+ * Captures OMP workers running as background terminals, whose parent links
+ * and sessions are not represented by the workspace pane tree.
+ */
+async function captureBackgroundWorkers(
+  terminals,
+  terminalMap,
+  agentMap,
+  paneTerminalIds,
+  paneSessions,
+  options,
+) {
+  const sessionByAddress = new Map(paneSessions);
+  const resolving = new Set();
+  const resolveTerminal = async (address) => {
+    if (sessionByAddress.has(address)) return sessionByAddress.get(address);
+    if (resolving.has(address)) return null;
+    const terminal = terminalMap.get(address);
+    if (!terminal) return null;
+    resolving.add(address);
+    try {
+      const agentKind = detectAgent(null, terminal, agentMap.get(address));
+      if (agentKind !== "omp") return null;
+      const agentSession = await resolveAgentSession(
+        null,
+        terminal,
+        agentMap.get(address),
+        agentKind,
+        options,
+      );
+      if (!agentSession?.value) return null;
+      const record = {
+        agent: agentKind,
+        agent_session: agentSession,
+        argv: resolveEffectiveArgv(null, terminal, agentKind, agentSession) || ["omp"],
+        cwd: terminal.cwd || "",
+        label: resolveEffectiveLabel(null, terminal, agentMap.get(address)),
+      };
+      sessionByAddress.set(address, record);
+      return record;
+    } finally {
+      resolving.delete(address);
+    }
+  };
+
+  const workers = [];
+  const seen = new Set();
+  for (const terminal of terminals) {
+    if (
+      !terminal?.address ||
+      !terminal.parent ||
+      paneTerminalIds.has(terminal.address) ||
+      (terminal.state && terminal.state !== "live")
+    ) continue;
+    const parent = await resolveTerminal(terminal.parent);
+    const worker = await resolveTerminal(terminal.address);
+    const parentSession = parent?.agent_session?.value;
+    const workerSession = worker?.agent_session?.value;
+    if (!parentSession || !workerSession) continue;
+    const key = `${parentSession}\u0000${workerSession}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    workers.push({
+      parent_session: parentSession,
+      agent: worker.agent,
+      agent_session: worker.agent_session,
+      argv: worker.argv,
+      cwd: worker.cwd,
+      label: worker.label,
+    });
+  }
+  return workers;
+}
+
+function terminalSessionPath(terminal) {
+  if (typeof terminal?.agent_session?.value === "string") return terminal.agent_session.value;
+  for (const argv of [terminal?.foreground?.argv, terminal?.argv]) {
+    if (!Array.isArray(argv)) continue;
+    const resumeIdx = argv.findIndex((arg) => arg === "--restore" || arg === "--resume");
+    if (resumeIdx !== -1 && typeof argv[resumeIdx + 1] === "string") return argv[resumeIdx + 1];
+    const pathArg = argv.find((arg) => typeof arg === "string" && arg.endsWith(".jsonl"));
+    if (pathArg) return pathArg;
+  }
+  return null;
+}
+
 
 /**
  * Capture the working state of the app into a Schema Version 3 session object.
@@ -869,7 +955,8 @@ export async function captureSession(
   const carriedAgents = options.carryAgents
     ? indexCarriedAgents(options.previousSession)
     : new Map();
-
+  const paneTerminalIds = new Set();
+  const paneSessions = new Map();
   const workspaces = [];
   for (let sIdx = 0; sIdx < spaces.length; sIdx++) {
     const space = spaces[sIdx];
@@ -914,7 +1001,7 @@ export async function captureSession(
           publicPaneNumbers[numStr] = pIdx + 1;
           const term = p.terminal ? terminalMap.get(p.terminal) : null;
           const agentEntry = p.terminal ? agentMap.get(p.terminal) : null;
-
+          if (p.terminal) paneTerminalIds.add(p.terminal);
           let agentKind = detectAgent(p, term, agentEntry);
           let agentSession = await resolveAgentSession(p, term, agentEntry, agentKind, paneOptions);
           const paneKey = p.pane || p.id;
@@ -946,6 +1033,7 @@ export async function captureSession(
             focused: Boolean(p.focused),
             zoomed: Boolean(p.zoomed),
           };
+          if (p.terminal) paneSessions.set(p.terminal, paneRecords[numStr]);
 
           if (p.focused) {
             focusedPaneNum = pIdx + 1;
@@ -985,7 +1073,14 @@ export async function captureSession(
       active_tab: activeTabIndex,
     });
   }
-
+  const workers = await captureBackgroundWorkers(
+    terminals,
+    terminalMap,
+    agentMap,
+    paneTerminalIds,
+    paneSessions,
+    paneOptions,
+  );
   const dedupedWorkspaces = dedupeWorkspaces(workspaces);
   let activeIndex = 0;
   if (activeSpaceIndex >= 0 && spaces[activeSpaceIndex]) {
@@ -1001,6 +1096,7 @@ export async function captureSession(
   return {
     version: 3,
     workspaces: dedupedWorkspaces,
+    workers,
     active: activeIndex,
     selected: activeIndex,
     sidebar_width: null,
@@ -1026,6 +1122,9 @@ export function countSessionPanes(session) {
         if (rec?.agent_session?.value) agentSessions++;
       }
     }
+  }
+  for (const worker of session?.workers || []) {
+    if (worker?.agent_session?.value) agentSessions++;
   }
   return { panes, agentSessions };
 }
@@ -1224,6 +1323,25 @@ export function reconcileSessionWithSnapshot(session, snapshot) {
   }
 
   const result = JSON.parse(JSON.stringify(session));
+  if (Array.isArray(snapshot.workers)) {
+    const workers = Array.isArray(result.workers) ? result.workers : [];
+    const workerSessionKey = (worker) => {
+      const value = worker?.agent_session?.value;
+      return typeof value === "string" && value ? normalizePath(value).toLowerCase() : null;
+    };
+    const seenWorkerSessions = new Set();
+    for (const worker of workers) {
+      const key = workerSessionKey(worker);
+      if (key) seenWorkerSessions.add(key);
+    }
+    for (const worker of snapshot.workers) {
+      const key = workerSessionKey(worker);
+      if (key && seenWorkerSessions.has(key)) continue;
+      workers.push(worker);
+      if (key) seenWorkerSessions.add(key);
+    }
+    result.workers = workers;
+  }
 
   for (let wIdx = 0; wIdx < result.workspaces.length; wIdx++) {
     const ws = result.workspaces[wIdx];
@@ -1423,6 +1541,14 @@ export async function getRestoreMarker(options = {}) {
  */
 export async function setRestoreMarker(sessionTimestamp, options = {}) {
   const ts = typeof sessionTimestamp === "number" ? sessionTimestamp : Number(sessionTimestamp) || Date.now();
+  const previousMarker =
+    typeof options.appliedWorkers !== "number" ? await getRestoreMarker(options) : null;
+  const previousAppliedWorkers = [previousMarker, inMemoryRestoreMarker].find(
+    (candidate) =>
+      candidate &&
+      (candidate.sessionTimestamp === ts || candidate.appliedTimestamp === ts) &&
+      typeof candidate.appliedWorkers === "number",
+  )?.appliedWorkers;
   const marker = {
     appliedTimestamp: ts,
     sessionTimestamp: ts,
@@ -1435,6 +1561,11 @@ export async function setRestoreMarker(sessionTimestamp, options = {}) {
   // an older build cannot be second-guessed into a duplicate restore storm.
   if (typeof options.appliedWorkspaces === "number") {
     marker.appliedWorkspaces = options.appliedWorkspaces;
+  }
+  if (typeof options.appliedWorkers === "number") {
+    marker.appliedWorkers = options.appliedWorkers;
+  } else if (typeof previousAppliedWorkers === "number") {
+    marker.appliedWorkers = previousAppliedWorkers;
   }
 
   inMemoryRestoreMarker = marker;
@@ -1552,6 +1683,49 @@ export async function isRestoreNeeded(session, options = {}) {
       typeof marker.appliedTimestamp === "number" &&
       marker.appliedTimestamp >= session.timestamp
     ) {
+      const savedWorkers = (session.workers || []).filter(
+        (worker) => worker?.parent_session && worker?.agent_session?.value,
+      );
+      if (savedWorkers.length > 0) {
+        const readTerminals = typeof options.terminals === "function" ? options.terminals : null;
+        let liveTerminals = null;
+        if (readTerminals) {
+          try {
+            const current = readTerminals();
+            liveTerminals = Array.isArray(current) ? current : null;
+          } catch {
+            liveTerminals = null;
+          }
+        }
+        if (liveTerminals) {
+          const activeTerminals = liveTerminals.filter(
+            (terminal) => !terminal.state || terminal.state === "live",
+          );
+          for (const worker of savedWorkers) {
+            const parentPath = normalizePath(worker.parent_session).toLowerCase();
+            const workerPath = normalizePath(worker.agent_session.value).toLowerCase();
+            const parent = activeTerminals.find(
+              (terminal) =>
+                normalizePath(terminalSessionPath(terminal) || "").toLowerCase() === parentPath,
+            );
+            if (
+              !parent?.address ||
+              !activeTerminals.some(
+                (terminal) =>
+                  String(terminal.parent || "").toLowerCase() === String(parent.address).toLowerCase() &&
+                  normalizePath(terminalSessionPath(terminal) || "").toLowerCase() === workerPath,
+              )
+            ) {
+              return true;
+            }
+          }
+        } else if (
+          typeof marker.appliedWorkers === "number" &&
+          savedWorkers.length > marker.appliedWorkers
+        ) {
+          return true;
+        }
+      }
       // Fix 2: the marker only proves the session was APPLIED once, not
       // that the spaces still exist. A real power cycle keeps the marker
       // but loses every space (host boots to zero or one pristine space),
@@ -1965,6 +2139,97 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
 }
 
 /**
+ * Restores background OMP workers under the matching live parent terminal.
+ */
+async function restoreBackgroundWorkers(workers, options) {
+  if (!Array.isArray(workers) || workers.length === 0 || typeof options.hc !== "function") {
+    return 0;
+  }
+  const getTerminals = typeof options.terminals === "function" ? options.terminals : () => [];
+  const waitMs = Number.isFinite(options.workerWaitMs) ? options.workerWaitMs : 10000;
+  const parentLookups = new Map();
+  const sessionKey = (value) => normalizePath(value).toLowerCase();
+  const currentTerminals = () => {
+    try {
+      const live = getTerminals();
+      return Array.isArray(live) ? live : [];
+    } catch {
+      return [];
+    }
+  };
+  const waitForSession = async (value) => {
+    const key = sessionKey(value);
+    if (parentLookups.has(key)) return parentLookups.get(key);
+    const lookup = (async () => {
+      const until = Date.now() + waitMs;
+      while (true) {
+        const terminal = currentTerminals().find(
+          (candidate) =>
+            (!candidate.state || candidate.state === "live") &&
+            sessionKey(terminalSessionPath(candidate) || "") === key,
+        );
+        if (terminal || Date.now() >= until) return terminal || null;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    })();
+    parentLookups.set(key, lookup);
+    return lookup;
+  };
+
+  let restored = 0;
+  for (const worker of workers) {
+    const parentPath = worker?.parent_session;
+    const workerPath = worker?.agent_session?.value;
+    const argv = Array.isArray(worker?.argv) ? worker.argv : [];
+    if (!parentPath || !workerPath || argv.length === 0) continue;
+    const parent = await waitForSession(parentPath);
+    if (!parent?.address) continue;
+
+    const sameSession = currentTerminals().find(
+      (terminal) =>
+        (!terminal.state || terminal.state === "live") &&
+        sessionKey(terminalSessionPath(terminal) || "") === sessionKey(workerPath),
+    );
+    if (sameSession) {
+      if (String(sameSession.parent || "").toLowerCase() === String(parent.address).toLowerCase()) {
+        restored++;
+      } else {
+        console.warn("session-restore: worker session is already live under another parent", workerPath);
+      }
+      continue;
+    }
+
+    const args = ["run", "--bg", "--json", "--parent", parent.address];
+    if (worker.cwd) args.push("--cwd", worker.cwd);
+    args.push(...argv);
+    try {
+      const result = await options.hc(args);
+      if (result?.code !== 0) {
+        console.warn("session-restore: background worker launch failed", result?.stderr || result?.code);
+        continue;
+      }
+      const launched = await (async () => {
+        const until = Date.now() + waitMs;
+        while (true) {
+          const live = currentTerminals().find(
+            (terminal) =>
+              (!terminal.state || terminal.state === "live") &&
+              String(terminal.parent || "").toLowerCase() === String(parent.address).toLowerCase() &&
+              sessionKey(terminalSessionPath(terminal) || "") === sessionKey(workerPath),
+          );
+          if (live || Date.now() >= until) return Boolean(live);
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      })();
+      if (launched) restored++;
+    } catch (error) {
+      console.warn("session-restore: background worker launch failed", error);
+    }
+  }
+  return restored;
+}
+
+/**
  * Executes idempotent restoration of session workspaces.
  *
  * @param {object} session Schema Version 3 session object
@@ -2266,12 +2531,17 @@ export async function applySessionRestore(session, options = {}) {
         } catch {}
       }
     }
+    const workersRestored = await restoreBackgroundWorkers(session.workers, {
+      ...options,
+      terminals: getTerminals,
+    });
 
     // Persist restore marker timestamp upon successful execution
     if (session.timestamp) {
       await setRestoreMarker(session.timestamp, {
         ...options,
         appliedWorkspaces: candidateWorkspaces.length,
+        appliedWorkers: workersRestored,
       });
     }
 

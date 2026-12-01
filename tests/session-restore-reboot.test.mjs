@@ -9,7 +9,9 @@ import {
   captureSession,
   countSessionPanes,
   decideSessionSave,
+  getRestoreMarker,
   isValidSession,
+  setRestoreMarker,
 } from "../mods/session-restore/model.js";
 
 const GRACE_MS = 120000;
@@ -282,4 +284,154 @@ test("decideSessionSave lets a deliberate pane close persist once the grace wind
     decideSessionSave({ capture: closedOne, lastGood: null, restoring: false, graceUntil: now + GRACE_MS, now }).save,
     true,
   );
+});
+test("reboot restores background workers under their matching chiefs once without replacing live spaces", async () => {
+  const chiefs = [
+    { name: "chief-a", session: "C:/sessions/chief-a.jsonl", worker: "C:/sessions/worker-a.jsonl" },
+    { name: "chief-b", session: "C:/sessions/chief-b.jsonl", worker: "C:/sessions/worker-b.jsonl" },
+  ];
+  const workspaces = chiefs.map((chief, i) => ({
+    id: `saved-${i}`,
+    custom_name: chief.name,
+    identity_cwd: "C:/project",
+    tabs: [
+      {
+        id: `saved-tab-${i}`,
+        custom_name: "Chief",
+        panes: {
+          1: {
+            id: `saved-pane-${i}`,
+            cwd: "C:/project",
+            label: "Chief",
+            argv: ["omp", "--restore", chief.session],
+            agent: "omp",
+            agent_session: { agent: "omp", kind: "path", value: chief.session },
+          },
+        },
+      },
+    ],
+  }));
+  const workers = chiefs.map((chief) => ({
+    parent_session: chief.session,
+    agent: "omp",
+    agent_session: { agent: "omp", kind: "path", value: chief.worker },
+    argv: ["omp", "--restore", chief.worker],
+    cwd: "C:/project",
+    label: "Worker",
+  }));
+  const session = { version: 3, timestamp: Date.now(), workspaces, workers };
+  assert.equal(countSessionPanes(session).agentSessions, 4);
+  const now = Date.now();
+  assert.deepEqual(
+    decideSessionSave({
+      capture: { workspaces, workers: [] },
+      lastGood: session,
+      restoring: false,
+      graceUntil: now - 1,
+      now,
+    }),
+    { save: false, reason: "agent-lost", agentLost: true },
+    "a post-reboot capture cannot overwrite the only saved worker sessions",
+  );
+
+  const spaces = [
+    {
+      id: "existing",
+      name: "existing",
+      named: true,
+      folder: "C:/existing",
+      active: true,
+      tabs: [{ id: "existing-tab", name: "existing", named: true, active: true }],
+    },
+  ];
+  const panes = [{ pane: "existing-pane", tab: "existing-tab", terminal: "existing-terminal", cwd: "C:/existing" }];
+  const terminals = [
+    {
+      address: "existing-terminal",
+      foreground: { name: "omp.exe", argv: ["omp", "--restore", "C:/sessions/existing.jsonl"] },
+    },
+  ];
+  const launches = [];
+  let seq = 0;
+  const run = (command, args = {}) => {
+    if (command === "space.new") {
+      seq++;
+      const id = `live-${seq}`;
+      const tabId = `live-tab-${seq}`;
+      const terminalId = `live-terminal-${seq}`;
+      spaces.push({
+        id,
+        name: args.name,
+        named: Boolean(args.name),
+        folder: args.folder,
+        active: false,
+        tabs: [{ id: tabId, name: args.tab, named: Boolean(args.tab), active: true }],
+      });
+      panes.push({ pane: `live-pane-${seq}`, tab: tabId, terminal: terminalId, cwd: args.folder });
+      terminals.push({
+        address: terminalId,
+        cwd: args.folder,
+        argv: args.argv,
+        foreground: { name: "omp.exe", argv: args.argv },
+      });
+      return null;
+    }
+    return null;
+  };
+  const hc = async (args) => {
+    launches.push(args);
+    const parent = args[args.indexOf("--parent") + 1];
+    const workerPath = args.at(-1);
+    const workerArgv = ["omp", "--restore", workerPath];
+    terminals.push({
+      address: `worker-${launches.length}`,
+      parent,
+      cwd: "C:/project",
+      argv: workerArgv,
+      foreground: { name: "omp.exe", argv: workerArgv },
+    });
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const options = {
+    force: true,
+    run,
+    hc,
+    spaces: () => spaces,
+    panes: () => panes,
+    terminals: () => terminals,
+    agents: () => [],
+    focused: () => null,
+    notify: () => {},
+    workerWaitMs: 0,
+  };
+
+  const first = await applySessionRestore(session, options);
+  assert.equal(first.success, true);
+  assert.deepEqual(
+    launches.map((args) => [args[args.indexOf("--parent") + 1], args.at(-1)]),
+    chiefs.map((chief, i) => [`live-terminal-${i + 1}`, chief.worker]),
+  );
+  assert.equal(spaces[0].id, "existing", "the user's existing space remains untouched");
+
+  await setRestoreMarker(session.timestamp, {
+    appliedWorkspaces: workspaces.length,
+    checking: () => true,
+  });
+  assert.equal((await getRestoreMarker()).appliedWorkers, 2, "marker rewrites retain the applied worker count");
+  for (let index = terminals.length - 1; index >= 0; index--) {
+    if (terminals[index].parent) terminals.splice(index, 1);
+  }
+
+  const second = await applySessionRestore(session, { ...options, force: false });
+  assert.equal(second.success, true);
+  assert.equal(launches.length, 4, "a rebooted host relaunches missing workers");
+  assert.deepEqual(
+    launches.slice(2).map((args) => [args[args.indexOf("--parent") + 1], args.at(-1)]),
+    chiefs.map((chief, i) => [`live-terminal-${i + 1}`, chief.worker]),
+  );
+
+  const third = await applySessionRestore(session, { ...options, force: false });
+  assert.equal(third.skipped, true, "a complete live restore respects its marker");
+  assert.equal(launches.length, 4, "a complete live restore does not duplicate workers");
+  assert.equal(spaces.length, 3, "restarts neither duplicate chiefs nor remove the existing space");
 });
