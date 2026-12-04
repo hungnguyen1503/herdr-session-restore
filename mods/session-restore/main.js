@@ -15,9 +15,16 @@ import {
   theme,
   props,
   closeOverlay,
+  hc,
 } from "herdr";
 
-import { captureSession, decideSessionSave } from "./model.js";
+import {
+  armWorkerKeep,
+  captureSession,
+  decideSessionSave,
+  loadSessionWithRetry,
+  withTimeout,
+} from "./model.js";
 import {
   loadSession,
   saveSession,
@@ -35,6 +42,12 @@ const SNAPSHOT_INTERVAL_MS = 30000;
 const SNAPSHOT_FILE_TICKS = 5;
 // Captures are held against the last good save for this long after a restore settles.
 const RESTORE_GRACE_MS = 120000;
+// A stalled host call must not pin the startup save hold forever.
+const STARTUP_LOAD_TIMEOUT_MS = 30000;
+const STARTUP_LOAD_RETRY_MS = 30000;
+
+// Bounds one pass of arming core keep on workers so it cannot stall a save.
+const WORKER_KEEP_TIMEOUT_MS = 15000;
 
 export class SessionRestore extends View {
   init(_props, cx) {
@@ -47,10 +60,14 @@ export class SessionRestore extends View {
     // Startup restore holds saves from init until it settles (see the startup spawn).
     this.restoring = true;
     this.graceUntil = 0;
+    // Background OMP workers already switched to core keep (see recordSessionState).
+    this.workerKeep = { armed: new Set(), failures: new Map() };
     // Diagnostic record mirrored to the shared key session-restore:state so
     // the last startup decision is readable from outside the app.
     this.diag = {
+      stage: "init",
       loadedAt: null,
+      loadAttempts: 0,
       previousTimestamp: null,
       gate: null,
       restored: null,
@@ -83,7 +100,16 @@ export class SessionRestore extends View {
       // Load previous session and restore on app start
       cx.spawn(async (cx) => {
         try {
-          const previous = await loadSession();
+          this.diag.stage = "loading";
+          const previous = await loadSessionWithRetry(loadSession, {
+            timeoutMs: STARTUP_LOAD_TIMEOUT_MS,
+            retryMs: STARTUP_LOAD_RETRY_MS,
+            onFailure: (attempt, error) => {
+              this.diag.loadAttempts = attempt;
+              this.diag.lastError = String(error?.message || error);
+              this.flushDiagnostics();
+            },
+          });
           this.diag.loadedAt = Date.now();
           this.diag.previousTimestamp =
             previous && typeof previous.timestamp === "number" ? previous.timestamp : null;
@@ -105,8 +131,12 @@ export class SessionRestore extends View {
               if (await isRestoreNeeded(previous)) {
                 this.diag.gate = "needed";
                 this.status = "Restoring previous session...";
+                this.diag.stage = "restoring";
                 cx.notify();
                 try {
+                  // Not raced against a timeout: restore creates terminals and
+                  // writes the marker, and a deadline cannot cancel it. Saves
+                  // must stay held until it really settles.
                   outcome = await restoreSession(previous);
                 } catch (err) {
                   failure = err;
@@ -131,7 +161,7 @@ export class SessionRestore extends View {
               // stays absent so the next startup retries. One failing step
               // must never abort the rest of the bookkeeping.
               let marker = null;
-              if (!failure && previous.timestamp) {
+              if (!failure && outcome?.success && previous.timestamp) {
                 try {
                   marker = await setRestoreMarker(previous.timestamp, {
                     appliedWorkspaces: Array.isArray(previous.workspaces)
@@ -153,6 +183,7 @@ export class SessionRestore extends View {
         } finally {
           this.restoring = false;
           this.graceUntil = Date.now() + RESTORE_GRACE_MS;
+          this.diag.stage = "settled";
           this.diag.liveSpaces = this.liveSpaceCount();
           this.flushDiagnostics();
         }
@@ -285,6 +316,26 @@ export class SessionRestore extends View {
       const currentAgents = typeof agents === "function" ? agents() : [];
       const currentFocus = typeof focused === "function" ? focused() : null;
 
+      // Core recovers only terminals it keeps; background workers are not, so
+      // arm them while they run. A shutdown capture must not wait on core.
+      if (!isFinalShutdown && typeof hc === "function") {
+        try {
+          await withTimeout(
+            armWorkerKeep({
+              terminals: currentTerminals,
+              panes: currentPanes,
+              agents: currentAgents,
+              hc,
+              state: this.workerKeep,
+            }),
+            WORKER_KEEP_TIMEOUT_MS,
+            "armWorkerKeep",
+          );
+        } catch (err) {
+          console.warn("session-restore: arming worker keep stalled", err);
+        }
+      }
+
       let ompHomeDir = "";
       try {
         if (typeof home === "function") ompHomeDir = home();
@@ -332,6 +383,7 @@ export class SessionRestore extends View {
       this.lastSavedAt = new Date().toLocaleTimeString();
       this.status = isFinalShutdown ? "Saved on shutdown" : "Auto-saved";
       this.diag.liveSpaces = currentSpaces.length;
+      this.diag.heldSave = null;
       this.diag.savedWorkspaces = Array.isArray(session.workspaces) ? session.workspaces.length : 0;
       this.flushDiagnostics();
     } catch (err) {
@@ -359,7 +411,7 @@ export class SessionRestore extends View {
           failure = err;
         }
         let marker = null;
-        if (!failure && session.timestamp) {
+        if (!failure && outcome?.success && session.timestamp) {
           try {
             marker = await setRestoreMarker(session.timestamp, {
               force: true,
@@ -368,7 +420,7 @@ export class SessionRestore extends View {
           } catch {}
         }
         this.recordRestoreOutcome(outcome, marker, failure);
-        this.status = failure ? "Manual restore failed" : "Restored from session.json";
+        this.status = failure || !outcome?.success ? "Manual restore failed" : "Restored from session.json";
       } else {
         notify({
           title: "Session Restore",

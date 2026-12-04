@@ -445,13 +445,14 @@ test("reconcileSessionWithSnapshot restores stripped agent state after app rewri
   );
 });
 
-test("snapshot workers recover an actual empty capture and merge by normalized session path", async () => {
+test("snapshot worker recovery preserves legacy ledgers but respects authoritative emptiness", async () => {
   const captured = await captureSession(
     [{ id: "chief-space", folder: "C:/project", tabs: [{ id: "chief-tab", name: "chief" }] }],
     [{ pane: "chief-pane", tab: "chief-tab", terminal: "chief-terminal", cwd: "C:/project" }],
     [{ address: "chief-terminal", cwd: "C:/project", foreground: { name: "nu.exe", argv: ["nu.exe"] } }],
   );
   assert.deepEqual(captured.workers, []);
+  assert.equal(captured.workers_complete, false, "a capture without prior worker identities cannot prove removals");
 
   const makeWorker = (value, label) => ({
     parent_session: "C:/sessions/chief.jsonl",
@@ -462,20 +463,85 @@ test("snapshot workers recover an actual empty capture and merge by normalized s
     label,
   });
   const snapshotWorker = makeWorker("C:/sessions/worker.jsonl", "snapshot worker");
-  const recovered = reconcileSessionWithSnapshot(captured, {
+  const legacyCapture = { ...captured };
+  delete legacyCapture.workers_complete;
+  const recovered = reconcileSessionWithSnapshot(legacyCapture, {
     ...captured,
     workers: [snapshotWorker],
   });
-  assert.deepEqual(recovered.workers, [snapshotWorker]);
+  assert.deepEqual(
+    recovered.workers,
+    [{ ...snapshotWorker, restorable: false }],
+    "legacy snapshot recovery preserves data without treating stale worker state as launch authority",
+  );
+
+  const authoritativeEmpty = reconcileSessionWithSnapshot(
+    { ...captured, workers_complete: true, workers: [] },
+    { ...captured, workers: [snapshotWorker] },
+  );
+  assert.deepEqual(authoritativeEmpty.workers, [], "a complete current capture must not resurrect removed workers");
 
   const primaryWorker = makeWorker("C:\\Sessions\\Worker.jsonl", "primary worker");
   const duplicateSnapshotWorker = makeWorker("c:/sessions/worker.jsonl", "stale snapshot worker");
   const additionalSnapshotWorker = makeWorker("C:/sessions/worker-2.jsonl", "second worker");
   const merged = reconcileSessionWithSnapshot(
-    { ...captured, workers: [primaryWorker] },
+    { ...legacyCapture, workers: [primaryWorker] },
     { ...captured, workers: [duplicateSnapshotWorker, additionalSnapshotWorker] },
   );
-  assert.deepEqual(merged.workers, [primaryWorker, additionalSnapshotWorker]);
+  assert.deepEqual(merged.workers, [
+    primaryWorker,
+    { ...additionalSnapshotWorker, restorable: false },
+  ]);
+});
+
+test("captureSession marks workers removed only when their prior terminal is explicitly non-live", async () => {
+  const before = {
+    workspaces: [{ id: "chief-space", tabs: [{ id: "chief-tab", panes: {} }] }],
+    workers: [{
+      terminal_address: "worker-1",
+      parent_address: "chief-terminal",
+      parent_session: "C:/sessions/chief.jsonl",
+      agent: "omp",
+      agent_session: { value: "C:/sessions/worker.jsonl" },
+      argv: ["omp", "--restore", "C:/sessions/worker.jsonl"],
+    }],
+  };
+  const capture = await captureSession(
+    [{ id: "chief-space", folder: "C:/project", tabs: [{ id: "chief-tab", name: "chief" }] }],
+    [{ pane: "chief-pane", tab: "chief-tab", terminal: "chief-terminal", cwd: "C:/project" }],
+    [
+      { address: "chief-terminal", foreground: { name: "omp.exe", argv: ["omp", "--resume", "C:/sessions/chief.jsonl"] } },
+      { address: "worker-1", parent: "chief-terminal", state: "exited", foreground: { name: "omp.exe" } },
+    ],
+    null,
+    [],
+    { previousSession: before },
+  );
+  assert.deepEqual(capture.workers, []);
+  assert.equal(capture.workers_complete, true);
+  const reconciled = reconcileSessionWithSnapshot(capture, { ...before, workers: before.workers });
+  assert.deepEqual(reconciled.workers, [], "explicit exit is authoritative and does not resurrect the ledger worker");
+  const ambiguous = await captureSession(
+    [{ id: "chief-space", folder: "C:/project", tabs: [{ id: "chief-tab", name: "chief" }] }],
+    [{ pane: "chief-pane", tab: "chief-tab", terminal: "chief-terminal", cwd: "C:/project" }],
+    [{ address: "chief-terminal", foreground: { name: "omp.exe", argv: ["omp", "--resume", "C:/sessions/chief.jsonl"] } }],
+    null,
+    [],
+    { previousSession: before },
+  );
+  assert.deepEqual(ambiguous.workers, [{ ...before.workers[0], restorable: false }]);
+  assert.equal(ambiguous.workers_complete, false, "a missing terminal is ambiguous, not removal evidence");
+  assert.deepEqual(
+    decideSessionSave({
+      capture: ambiguous,
+      lastGood: before,
+      restoring: false,
+      graceUntil: 9999,
+      now: 10000,
+    }),
+    { save: true, reason: "settled" },
+    "quarantining the prior worker preserves its data without blocking other saves",
+  );
 });
 
 test("reconcileSessionWithSnapshot handles missing or empty sessions gracefully", () => {
@@ -1411,6 +1477,100 @@ test("captureSession keeps background workers linked to the correct chief sessio
     chiefs.map(({ path, worker }) => [path, worker]),
   );
 });
+test("captureSession rejects ambiguous parent session identities instead of mislinking workers", async () => {
+  const spaces = [
+    { id: "space-a", folder: "C:/project", tabs: [{ id: "tab-a", name: "chief-a" }] },
+    { id: "space-b", folder: "C:/project", tabs: [{ id: "tab-b", name: "chief-b" }] },
+  ];
+  const panes = [
+    { pane: "pane-a", tab: "tab-a", terminal: "chief-a", cwd: "C:/project" },
+    { pane: "pane-b", tab: "tab-b", terminal: "chief-b", cwd: "C:/project" },
+  ];
+  const sharedChiefPath = "C:/sessions/shared-chief.jsonl";
+  const terminals = [
+    { address: "chief-a", foreground: { name: "omp.exe", argv: ["omp", "--resume", sharedChiefPath] } },
+    { address: "chief-b", foreground: { name: "omp.exe", argv: ["omp", "--resume", sharedChiefPath] } },
+    { address: "worker-a", parent: "chief-a", foreground: { name: "omp.exe", argv: ["omp", "--resume", "C:/sessions/worker-a.jsonl"] } },
+    { address: "worker-b", parent: "chief-b", foreground: { name: "omp.exe", argv: ["omp", "--resume", "C:/sessions/worker-b.jsonl"] } },
+  ];
+
+  const capture = await captureSession(spaces, panes, terminals);
+  assert.deepEqual(capture.workers, [], "a parent session path shared by distinct live terminals cannot identify a restore parent");
+  assert.equal(capture.workers_complete, false);
+});
+
+test("captureSession rejects session identities shared by distinct parent or worker terminals", async () => {
+  const spaces = [{ id: "space", folder: "C:/project", tabs: [{ id: "tab", name: "chief" }] }];
+  const panes = [{ pane: "pane", tab: "tab", terminal: "chief", cwd: "C:/project" }];
+  const terminal = (address, session, parent) => ({
+    address,
+    parent,
+    foreground: { name: "omp.exe", argv: ["omp", "--resume", session] },
+  });
+  const chief = "C:/sessions/chief.jsonl";
+  const worker = "C:/sessions/worker.jsonl";
+
+  for (const terminals of [
+    [terminal("chief", chief), terminal("worker-a", worker, "chief"), terminal("worker-b", worker, "chief")],
+    [terminal("chief", chief), terminal("worker-a", chief, "chief")],
+  ]) {
+    const capture = await captureSession(spaces, panes, terminals);
+    assert.deepEqual(capture.workers, []);
+    assert.equal(capture.workers_complete, false);
+  }
+});
+
+test("captureSession preserves a worker that is also the parent of another worker", async () => {
+  const spaces = [{ id: "space", folder: "C:/project", tabs: [{ id: "tab", name: "chief" }] }];
+  const panes = [{ pane: "pane", tab: "tab", terminal: "chief", cwd: "C:/project" }];
+  const terminal = (address, parent, session) => ({
+    address, parent, foreground: { name: "omp.exe", argv: ["omp", "--resume", session] },
+  });
+  const capture = await captureSession(spaces, panes, [
+    terminal("chief", null, "C:/sessions/chief.jsonl"),
+    terminal("worker", "chief", "C:/sessions/worker.jsonl"),
+    terminal("grandchild", "worker", "C:/sessions/grandchild.jsonl"),
+  ]);
+  assert.deepEqual(capture.workers.map((worker) => [worker.parent_session, worker.agent_session.value]), [
+    ["C:/sessions/chief.jsonl", "C:/sessions/worker.jsonl"],
+    ["C:/sessions/worker.jsonl", "C:/sessions/grandchild.jsonl"],
+  ]);
+});
+
+
+test("captureSession does not guess a background worker session from disk discovery", async (t) => {
+  const baseDir = path.join(process.cwd(), ".tmp", `test-worker-discovery-${Date.now()}`);
+  const homeDir = "C:/workspace/user";
+  const cwd = "C:/workspace/user/worker-project";
+  const sessionDir = path.join(baseDir, getOmpSessionSlug(cwd, homeDir));
+  fs.mkdirSync(sessionDir, { recursive: true });
+  const discoveredPath = path.join(sessionDir, "2026-12-03T01-00-00-000Z_worker.jsonl");
+  fs.writeFileSync(
+    discoveredPath,
+    JSON.stringify({ type: "session", version: 3, id: "worker-id", cwd, timestamp: "2026-12-03T01:00:00.000Z" }) + "\n",
+    "utf8",
+  );
+  t.after(() => {
+    try { fs.rmSync(baseDir, { recursive: true, force: true }); } catch {}
+    clearSessionDiscoveryCache();
+  });
+
+  const claimedSessions = new Set();
+  const capture = await captureSession(
+    [{ id: "space", folder: cwd, tabs: [{ id: "chief-tab", name: "chief" }] }],
+    [{ pane: "chief-pane", tab: "chief-tab", terminal: "chief", cwd }],
+    [
+      { address: "chief", foreground: { name: "omp.exe", argv: ["omp", "--resume", "C:/sessions/chief.jsonl"] } },
+      { address: "worker", parent: "chief", cwd, foreground: { name: "omp.exe" } },
+    ],
+    null,
+    [],
+    { sessionsDir: baseDir, homeDir, bypassCache: true, claimedSessions },
+  );
+  assert.deepEqual(capture.workers, [], "a nearby disk session does not prove the worker's identity");
+  assert.equal(capture.workers_complete, false);
+  assert.equal(claimedSessions.has(normalizePath(discoveredPath).toLowerCase()), false);
+});
 
 test("setRestoreMarker persists through injected host storage APIs and getRestoreMarker reads them back", async () => {
   // Model.js cannot import herdr, so the host storage APIs arrive through
@@ -2244,6 +2404,43 @@ test("decideSessionSave holds a capture that kept the panes but lost an agent, t
   assert.equal(
     decideSessionSave({ capture: closed, lastGood: before, restoring: false, graceUntil, now }).save,
     true,
+  );
+});
+test("decideSessionSave preserves unresolved worker data beyond the bounded agent-loss hold", () => {
+  const workerPath = "C:/sessions/worker.jsonl";
+  const workspaces = [{ id: "w", tabs: [{ id: "t", panes: { "1": { agent: "omp", agent_session: { value: "C:/sessions/chief.jsonl" } } } }] }];
+  const worker = {
+    terminal_address: "worker-1",
+    parent_session: "C:/sessions/chief.jsonl",
+    agent: "omp",
+    agent_session: { value: workerPath },
+    argv: ["omp", "--restore", workerPath],
+  };
+  const lastGood = { workspaces, workers: [worker] };
+  const now = 1000000;
+  const graceUntil = now - 1;
+
+  assert.deepEqual(
+    decideSessionSave({
+      capture: { workspaces, workers: [], workers_complete: false },
+      lastGood,
+      restoring: false,
+      graceUntil,
+      now: now + AGENT_LOSS_HOLD_MS,
+      agentLossSince: now,
+    }),
+    { save: false, reason: "workers-unresolved" },
+  );
+  assert.deepEqual(
+    decideSessionSave({
+      capture: { workspaces, workers: [], workers_complete: true },
+      lastGood,
+      restoring: false,
+      graceUntil,
+      now,
+    }),
+    { save: true, reason: "settled" },
+    "explicitly complete worker removal saves immediately instead of being held or resurrected",
   );
 });
 

@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Background OMP workers (and workers chained under workers) now survive a power
+  cycle: the mod arms core `hc keep` on them while they run, so core recovers
+  them in place under their recovered chief. Previously only pane terminals were
+  kept, and every worker ended at reboot.
+- A startup session load that never settles is retried every 30 s instead of
+  holding every save for the whole run (the load is read-only, so a stalled
+  attempt is safe to abandon; restore is never raced against a timeout). The
+  shared `session-restore:state` gains `stage` and `loadAttempts`, and a stale
+  `heldSave` clears once a save succeeds.
 - A power cycle keeps every space, tab, and pane while killing the agents inside
   them. Restore now relaunches a saved agent tab whose only live match is a bare
   shell tab, instead of counting the name match as already restored.

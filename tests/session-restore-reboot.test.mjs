@@ -222,12 +222,16 @@ test("reboot: every OMP pane is relaunched exactly once and no early capture rep
   const result = await applySessionRestore(loaded, host.restoreOptions());
   assert.equal(result.success, true);
 
-  // Exactly one relaunch per OMP pane, each with its resume command.
-  const relaunched = host.launches.filter((argv) => argv.includes("--restore")).map((argv) => argv[2]);
-  assert.equal(relaunched.length, 3);
-  for (const sessionPath of [CHIEF, WORKER_A, WORKER_B]) {
-    assert.equal(relaunched.filter((p) => p === sessionPath).length, 1, sessionPath);
-  }
+  // OMP's documented --restore mode resumes the transcript and continues its unfinished turn.
+  // Keep the generated command exact: --resume would restore context but not retry that work.
+  assert.deepEqual(
+    host.launches.filter((argv) => argv[0] === "omp"),
+    [
+      ["omp", "--restore", CHIEF],
+      ["omp", "--restore", WORKER_A],
+      ["omp", "--restore", WORKER_B],
+    ],
+  );
 
   // Grace window after the restore settles: restored panes have not started yet, so a tick is held.
   const graceUntil = Date.now() + GRACE_MS;
@@ -330,7 +334,7 @@ test("reboot restores background workers under their matching chiefs once withou
       graceUntil: now - 1,
       now,
     }),
-    { save: false, reason: "agent-lost", agentLost: true },
+    { save: false, reason: "workers-unresolved" },
     "a post-reboot capture cannot overwrite the only saved worker sessions",
   );
 
@@ -405,6 +409,12 @@ test("reboot restores background workers under their matching chiefs once withou
     workerWaitMs: 0,
   };
 
+  const failed = await applySessionRestore(session, {
+    ...options,
+    hc: async () => ({ code: 1, stderr: "worker launch failed" }),
+  });
+  assert.equal(failed.success, false, "missing workers must not be reported as restored");
+
   const first = await applySessionRestore(session, options);
   assert.equal(first.success, true);
   assert.deepEqual(
@@ -434,4 +444,43 @@ test("reboot restores background workers under their matching chiefs once withou
   assert.equal(third.skipped, true, "a complete live restore respects its marker");
   assert.equal(launches.length, 4, "a complete live restore does not duplicate workers");
   assert.equal(spaces.length, 3, "restarts neither duplicate chiefs nor remove the existing space");
+});
+
+test("worker restore refuses ambiguous parents, duplicate workers, and unresolved live workers", async () => {
+  const chiefPath = "C:/sessions/chief.jsonl";
+  const workerPath = "C:/sessions/worker.jsonl";
+  const session = {
+    version: 3,
+    timestamp: Date.now(),
+    workspaces: [{ id: "saved", custom_name: "chief", identity_cwd: "C:/project", tabs: [] }],
+    workers: [{
+      parent_session: chiefPath,
+      agent_session: { agent: "omp", kind: "path", value: workerPath },
+      argv: ["omp", "--restore", workerPath],
+    }],
+  };
+  const spaces = [{ id: "space", name: "chief", named: true, folder: "C:/project", tabs: [] }];
+  const chief = ompTerminal("chief", chiefPath);
+  const liveWorker = (address) => ({ ...ompTerminal(address, workerPath), parent: "chief" });
+  const scenarios = [
+    [chief, ompTerminal("other-chief", chiefPath)],
+    [chief, liveWorker("worker-a"), liveWorker("worker-b")],
+    [chief, { address: "unknown", parent: "chief", state: "live", agent: "omp" }],
+  ];
+  for (const terminals of scenarios) {
+    const launches = [];
+    const result = await applySessionRestore(session, {
+      force: true,
+      spaces: () => spaces,
+      panes: () => [],
+      terminals: () => terminals,
+      agents: () => [],
+      focused: () => null,
+      run: () => null,
+      hc: async (args) => { launches.push(args); return { code: 0 }; },
+      workerWaitMs: 0,
+    });
+    assert.equal(result.success, false);
+    assert.deepEqual(launches, []);
+  }
 });
