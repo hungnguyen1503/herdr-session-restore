@@ -854,9 +854,7 @@ async function captureBackgroundWorkers(
     try {
       const agentKind = detectAgent(null, terminal, agentMap.get(address));
       if (agentKind !== "omp") return null;
-      // Workers have no pane identity to disambiguate disk matches. Only
-      // accept a session explicitly reported by the live terminal/agent.
-      const agentSession = await resolveAgentSession(
+      let agentSession = await resolveAgentSession(
         null,
         terminal,
         agentMap.get(address),
@@ -864,15 +862,24 @@ async function captureBackgroundWorkers(
         { ...options, discover: false },
       );
       if (!agentSession?.value) {
+        // Terminal data never names a worker's session; recover it from the
+        // transcript OMP created when this worker started.
+        const found = await discoverWorkerSession(terminal, options);
+        if (found) agentSession = { source: "herdr:omp", agent: "omp", kind: "path", value: found };
+      }
+      if (!agentSession?.value) {
         complete = false;
         return null;
       }
       const record = {
         agent: agentKind,
         agent_session: agentSession,
-        argv: resolveEffectiveArgv(null, terminal, agentKind, agentSession) || ["omp"],
+        argv: workerLaunchArgv(terminal, agentSession.value),
         cwd: terminal.cwd || "",
         label: resolveEffectiveLabel(null, terminal, agentMap.get(address)),
+        labels: restorableLabels(terminal),
+        die_with_parent: typeof terminal.die_with_parent === "boolean" ? terminal.die_with_parent : null,
+        notify: typeof terminal.notify === "boolean" ? terminal.notify : null,
       };
       sessionByAddress.set(address, record);
       return record;
@@ -885,20 +892,22 @@ async function captureBackgroundWorkers(
   for (const terminal of terminals) {
     if (
       !terminal?.address ||
-      !terminal.parent ||
+      String(terminal.address).includes("/") ||
       paneTerminalIds.has(terminal.address) ||
       (terminal.state && terminal.state !== "live")
     ) continue;
-    const parent = await resolveTerminal(terminal.parent);
+    // A parentless terminal is a main agent only when Bunny labelled it one.
+    if (!terminal.parent && terminal.labels?.["bunny.role"] !== "chief") continue;
+    const parent = terminal.parent ? await resolveTerminal(terminal.parent) : null;
     const worker = await resolveTerminal(terminal.address);
-    const parentSession = parent?.agent_session?.value;
+    const parentSession = parent?.agent_session?.value || null;
     const workerSession = worker?.agent_session?.value;
-    if (!parentSession || !workerSession) {
+    if (!workerSession || (terminal.parent && !parentSession)) {
       complete = false;
       continue;
     }
     candidates.push({
-      parent_address: terminal.parent,
+      parent_address: terminal.parent || null,
       parent_session: parentSession,
       terminal_address: terminal.address,
       agent: worker.agent,
@@ -906,6 +915,9 @@ async function captureBackgroundWorkers(
       argv: worker.argv,
       cwd: worker.cwd,
       label: worker.label,
+      labels: worker.labels,
+      die_with_parent: worker.die_with_parent,
+      notify: worker.notify,
       restorable: true,
     });
   }
@@ -937,7 +949,9 @@ async function captureBackgroundWorkers(
   };
   const sessionAddresses = uniqueCountBy(
     candidates.flatMap((worker) => [
-      { session: worker.parent_session, address: worker.parent_address },
+      ...(worker.parent_session
+        ? [{ session: worker.parent_session, address: worker.parent_address }]
+        : []),
       { session: worker.agent_session.value, address: worker.terminal_address },
     ]),
     (entry) => normalizePath(entry.session).toLowerCase(),
@@ -947,7 +961,8 @@ async function captureBackgroundWorkers(
   const seenAddresses = new Set();
   for (const worker of candidates) {
     if (
-      sessionAddresses.get(normalizePath(worker.parent_session).toLowerCase()).size > 1 ||
+      (worker.parent_session &&
+        sessionAddresses.get(normalizePath(worker.parent_session).toLowerCase()).size > 1) ||
       sessionAddresses.get(normalizePath(worker.agent_session.value).toLowerCase()).size > 1 ||
       seenAddresses.has(worker.terminal_address)
     ) {
@@ -973,6 +988,207 @@ async function captureBackgroundWorkers(
     if (key) capturedWorkerSessions.add(key);
   }
   return { workers, complete };
+}
+
+const RESTORE_LABEL_SKIP = /^(herdr\.|session-restore\.)|^where$/;
+
+/**
+ * Labels worth carrying over a relaunch (Bunny's bunny.* ownership keys and
+ * anything else a launcher set). Host-owned herdr.* labels, the derived
+ * `where` label and this mod's own bookkeeping labels are regenerated.
+ *
+ * @param {any} terminal
+ * @returns {Record<string, string>|null}
+ */
+export function restorableLabels(terminal) {
+  const out = {};
+  const labels = terminal?.labels;
+  if (labels && typeof labels === "object") {
+    for (const [key, value] of Object.entries(labels)) {
+      if (key && typeof value === "string" && !RESTORE_LABEL_SKIP.test(key)) out[key] = value;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Relaunch argv for an OMP terminal: its own flags (model, config,
+ * extensions, approval mode) with the session to resume inserted, so the
+ * agent comes back configured as it was and in its own session.
+ *
+ * @param {any} terminal
+ * @param {string} sessionPath
+ * @returns {string[]}
+ */
+export function workerLaunchArgv(terminal, sessionPath) {
+  const isOmp = (argv) =>
+    Array.isArray(argv) && argv.length > 0 && /(^|[\\/])omp(\.exe)?$/i.test(String(argv[0]));
+  const source = isOmp(terminal?.argv) ? terminal.argv : isOmp(terminal?.foreground?.argv) ? terminal.foreground.argv : null;
+  const rest = [];
+  const args = source ? source.slice(1) : [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--restore" || arg === "--resume") {
+      i++;
+      continue;
+    }
+    if (typeof arg === "string" && (arg.startsWith("--restore=") || arg.startsWith("--resume="))) continue;
+    rest.push(arg);
+  }
+  return ["omp", "--restore", sessionPath, ...rest];
+}
+
+const WORKER_SESSION_BEFORE_MS = 5000;
+const WORKER_SESSION_AFTER_MS = 120000;
+const WORKER_SESSION_CACHE = new Map();
+const WORKER_SESSION_TTL_MS = 60000;
+
+function sessionFileTimestamp(name) {
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z_/.exec(name);
+  return m ? Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`) : NaN;
+}
+
+/**
+ * Finds the session transcript of a background OMP worker. Core terminal data
+ * never exposes it for a worker launched without --restore, but OMP names the
+ * transcript after its start time, so the one created right after the
+ * terminal started, in the worker's cwd, is the worker's. Without a start time
+ * only a unique title match is accepted.
+ *
+ * @param {any} terminal
+ * @param {object} [options]
+ * @returns {Promise<string|null>}
+ */
+export async function discoverWorkerSession(terminal, options = {}) {
+  const cwd = terminal?.cwd || terminal?.last_cwd;
+  if (!cwd) return null;
+  const created = [terminal.created_ms, terminal.created].find((value) => Number.isFinite(value));
+  const cacheKey = `${options.sessionsDir || options.homeDir || ""}|${terminal.address}|${created ?? ""}`;
+  const claimed = options.claimedSessions instanceof Set ? options.claimedSessions : null;
+  const isClaimed = (p) => Boolean(claimed && claimed.has(normalizePath(p).toLowerCase()));
+  const claim = (p) => {
+    if (claimed) claimed.add(normalizePath(p).toLowerCase());
+    return p;
+  };
+  const now = Date.now();
+  const cached = WORKER_SESSION_CACHE.get(cacheKey);
+  if (cached && now - cached.at < (options.ttlMs ?? WORKER_SESSION_TTL_MS) && !isClaimed(cached.path)) {
+    return claim(cached.path);
+  }
+
+  let userHome = options.homeDir;
+  if (!userHome) {
+    try {
+      userHome = os.homedir();
+    } catch {}
+  }
+  const baseSessionsDir = options.sessionsDir || (userHome ? `${normalizePath(userHome)}/.omp/agent/sessions` : "");
+  const slug = getOmpSessionSlug(cwd, userHome);
+  if (!baseSessionsDir || !slug) return null;
+  const dir = path.join(baseSessionsDir, slug);
+  let entries;
+  try {
+    entries = await fs.readdir(dir);
+  } catch {
+    return null;
+  }
+  const files = entries.filter((f) => f.endsWith(".jsonl")).sort((a, b) => b.localeCompare(a));
+  const target = { cwd, title: terminal.title };
+  let pick = null;
+
+  if (created !== undefined) {
+    const candidates = files
+      .map((file) => ({ file, delta: sessionFileTimestamp(file) - created }))
+      .filter((c) => c.delta >= -WORKER_SESSION_BEFORE_MS && c.delta <= WORKER_SESSION_AFTER_MS)
+      .sort((a, b) => Math.abs(a.delta) - Math.abs(b.delta));
+    for (const candidate of candidates) {
+      const full = normalizePath(path.join(dir, candidate.file));
+      if (isClaimed(full)) continue;
+      const header = parseOmpSessionHeader(await readSessionHead(full, options.chunkSize ?? 4096));
+      if (scoreOmpSessionMatch(header, target).score > 0) {
+        pick = full;
+        break;
+      }
+    }
+  } else {
+    let best = null;
+    let tied = false;
+    for (const file of files.slice(0, options.maxFiles ?? 20)) {
+      const full = normalizePath(path.join(dir, file));
+      if (isClaimed(full)) continue;
+      const header = parseOmpSessionHeader(await readSessionHead(full, options.chunkSize ?? 4096));
+      const match = scoreOmpSessionMatch(header, target);
+      if (!match.titleMatched || match.score < 150) continue;
+      if (!best || match.score > best.score) {
+        best = { full, score: match.score };
+        tied = false;
+      } else if (match.score === best.score) {
+        tied = true;
+      }
+    }
+    if (best && !tied) pick = best.full;
+  }
+
+  if (!pick) return null;
+  WORKER_SESSION_CACHE.set(cacheKey, { path: pick, at: now });
+  return claim(pick);
+}
+
+/**
+ * Keeps tabs whose terminal still runs after the host dropped their pane.
+ * While the app tears down, panes disappear one by one although the
+ * terminals live on; capturing that would shrink the saved session to
+ * whatever pane died last. A terminal that is gone (finished, killed) is a
+ * deliberate close and is not carried.
+ *
+ * @param {object[]} workspaces captured workspaces, extended in place
+ * @param {object|null} previous last saved session
+ * @param {Map<string, any>} terminalMap
+ * @param {Set<string>} paneTerminalIds extended with carried terminals
+ * @param {Map<string, object>} paneSessions extended with carried pane records
+ */
+function carryLivePanes(workspaces, previous, terminalMap, paneTerminalIds, paneSessions) {
+  const isLive = (address) => {
+    const terminal = terminalMap.get(address);
+    return Boolean(terminal) && (!terminal.state || terminal.state === "live");
+  };
+  const clone = (value) => JSON.parse(JSON.stringify(value));
+  for (const prevWs of previous?.workspaces || []) {
+    if (!prevWs?.id) continue;
+    let ws = workspaces.find((candidate) => candidate.id === prevWs.id);
+    const prevTabs = prevWs.tabs || [];
+    for (let tIdx = 0; tIdx < prevTabs.length; tIdx++) {
+      const prevTab = prevTabs[tIdx];
+      if (!prevTab?.id || ws?.tabs.some((tab) => tab.id === prevTab.id)) continue;
+      const entries = Object.entries(prevTab.panes || {});
+      const kept = entries.filter(
+        ([, rec]) => rec?.terminal && !paneTerminalIds.has(rec.terminal) && isLive(rec.terminal),
+      );
+      if (kept.length === 0) continue;
+      let tab;
+      if (kept.length === entries.length) {
+        tab = clone(prevTab);
+      } else {
+        tab = {
+          ...clone({ ...prevTab, panes: undefined, layout: undefined }),
+          layout: { Pane: 1 },
+          panes: Object.fromEntries(kept.map(([, rec], i) => [String(i + 1), clone(rec)])),
+          focused: 1,
+          root_pane: 1,
+        };
+      }
+      if (!ws) {
+        ws = { ...clone({ ...prevWs, tabs: undefined }), tabs: [], active_tab: 0 };
+        workspaces.push(ws);
+      }
+      const at = Math.min(tIdx, ws.tabs.length);
+      ws.tabs.splice(at, 0, tab);
+      for (const rec of Object.values(tab.panes)) {
+        paneTerminalIds.add(rec.terminal);
+        paneSessions.set(rec.terminal, rec);
+      }
+    }
+  }
 }
 
 function terminalSessionPath(terminal) {
@@ -1101,6 +1317,7 @@ export async function captureSession(
             label,
             argv,
             terminal: p.terminal,
+            labels: restorableLabels(term),
             branch: p.branch || term?.branch || null,
             status: p.status || term?.status || null,
             app: agentKind || p.app || term?.report?.app || null,
@@ -1150,6 +1367,7 @@ export async function captureSession(
       active_tab: activeTabIndex,
     });
   }
+  carryLivePanes(workspaces, options.previousSession, terminalMap, paneTerminalIds, paneSessions);
   const workerCapture = await captureBackgroundWorkers(
     terminals,
     terminalMap,
@@ -1387,6 +1605,80 @@ export async function armWorkerKeep({ terminals, panes = [], agents = [], hc, st
 }
 
 /**
+ * Adds the detail the brief terminal listing may lack (argv, labels, start
+ * time, parent policy) from `hc get`, which is what worker capture and label
+ * restore depend on. Fields the host already reports win. Without `hc` (final
+ * shutdown capture, which must not wait on core) only details cached by an
+ * earlier call are merged.
+ *
+ * @param {any[]} terminals
+ * @param {{ hc?: Function|null, cache: Map<string, object>, timeoutMs?: number }} options
+ * @returns {Promise<any[]>}
+ */
+export async function enrichTerminals(terminals, { hc, cache, timeoutMs = 5000 }) {
+  const complete = (t) => t.labels && Array.isArray(t.argv) && Number.isFinite(t.created_ms);
+  const fetchDetail = async (address) => {
+    try {
+      const result = await withTimeout(hc(["get", address, "--json"]), timeoutMs, `hc get ${address}`);
+      if (result?.code !== 0) return;
+      const detail = JSON.parse(result.stdout);
+      if (detail && typeof detail === "object") cache.set(address, detail);
+    } catch (error) {
+      console.warn("session-restore: hc get failed for", address, error);
+    }
+  };
+  const wanted = (terminals || []).filter(
+    (t) => t?.address && !String(t.address).includes("/") && (!t.state || t.state === "live") && !complete(t),
+  );
+  if (typeof hc === "function") await Promise.all(wanted.map((t) => fetchDetail(t.address)));
+  const live = new Set((terminals || []).map((t) => t?.address));
+  for (const address of [...cache.keys()]) if (!live.has(address)) cache.delete(address);
+  return (terminals || []).map((t) => {
+    const detail = t?.address ? cache.get(t.address) : null;
+    return detail && !complete(t) ? { ...detail, ...t } : t;
+  });
+}
+
+let timerHost = null;
+
+/**
+ * Registers the host's cx.timer. The herdr shell has no setTimeout, so every
+ * delay and deadline in this module goes through here; the global is only a
+ * fallback for runtimes (tests) that have one.
+ *
+ * @param {{ after: (ms: number, handler: () => void) => { cancel?: () => void } }|null} timer
+ */
+export function setTimerHost(timer) {
+  timerHost = timer && typeof timer.after === "function" ? timer : null;
+}
+
+function scheduleAfter(ms, handler) {
+  if (timerHost) {
+    const task = timerHost.after(ms, () => handler());
+    return () => {
+      try {
+        task?.cancel?.();
+      } catch {}
+    };
+  }
+  if (typeof setTimeout === "function") {
+    const id = setTimeout(handler, ms);
+    return () => clearTimeout(id);
+  }
+  throw new Error("session-restore: no timer available; register cx.timer with setTimerHost");
+}
+
+/**
+ * @param {number} ms
+ * @returns {Promise<void>}
+ */
+export function sleep(ms) {
+  return new Promise((resolve) => {
+    scheduleAfter(ms, resolve);
+  });
+}
+
+/**
  * Rejects when a host call does not settle in time, so one stalled call
  * cannot pin an entire lifecycle step.
  *
@@ -1397,11 +1689,11 @@ export async function armWorkerKeep({ terminals, panes = [], agents = [], hc, st
  * @returns {Promise<T>}
  */
 export function withTimeout(promise, ms, label) {
-  let timer;
+  let cancel = () => {};
   const timeout = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    cancel = scheduleAfter(ms, () => reject(new Error(`${label} timed out after ${ms}ms`)));
   });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([promise, timeout]).finally(() => cancel());
 }
 
 /**
@@ -1422,7 +1714,7 @@ export async function loadSessionWithRetry(load, options = {}) {
       return await withTimeout(Promise.resolve().then(load), timeoutMs, "loadSession");
     } catch (error) {
       if (typeof options.onFailure === "function") options.onFailure(attempt, error);
-      await new Promise((resolve) => setTimeout(resolve, retryMs));
+      await sleep(retryMs);
     }
   }
 }
@@ -2383,7 +2675,7 @@ async function restoreBackgroundWorkers(workers, options) {
         );
         if (matches.length > 1) return null;
         if (matches.length === 1 || Date.now() >= until) return matches[0] || null;
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await sleep(100);
       }
     })();
     parentLookups.set(key, lookup);
@@ -2391,14 +2683,20 @@ async function restoreBackgroundWorkers(workers, options) {
   };
 
   let restored = 0;
-  for (const worker of workers) {
+  // Main agents first so the workers launched under them find their parent.
+  const ordered = [...workers].sort(
+    (a, b) => Number(Boolean(a?.parent_session)) - Number(Boolean(b?.parent_session)),
+  );
+  for (const worker of ordered) {
     if (worker?.restorable === false) continue;
     const parentPath = worker?.parent_session;
     const workerPath = worker?.agent_session?.value;
     const argv = Array.isArray(worker?.argv) ? worker.argv : [];
-    if (!parentPath || !workerPath || argv.length === 0) continue;
-    const parent = await waitForSession(parentPath);
-    if (!parent?.address) continue;
+    if (!workerPath || argv.length === 0 || (worker?.parent_address && !parentPath)) continue;
+    const parent = parentPath ? await waitForSession(parentPath) : null;
+    if (parentPath && !parent?.address) continue;
+    const parentAddress = parent ? String(parent.address).toLowerCase() : "";
+    const underParent = (terminal) => String(terminal.parent || "").toLowerCase() === parentAddress;
 
     const liveTerminals = currentTerminals();
     const matches = liveTerminals.filter(
@@ -2409,24 +2707,21 @@ async function restoreBackgroundWorkers(workers, options) {
     if (matches.length > 1) continue;
     const sameSession = matches[0];
     if (sameSession) {
-      if (String(sameSession.parent || "").toLowerCase() === String(parent.address).toLowerCase()) {
+      if (underParent(sameSession)) {
         restored++;
       } else {
         console.warn("session-restore: worker session is already live under another parent", workerPath);
       }
       continue;
     }
-    if (liveTerminals.some((terminal) =>
+    if (parent && liveTerminals.some((terminal) =>
       (!terminal.state || terminal.state === "live") &&
-      String(terminal.parent || "").toLowerCase() === String(parent.address).toLowerCase() &&
+      underParent(terminal) &&
       detectAgent(null, terminal, null) === "omp" &&
       !terminalSessionPath(terminal)
     )) continue;
 
-
-    const args = ["run", "--bg", "--json", "--parent", parent.address];
-    if (worker.cwd) args.push("--cwd", worker.cwd);
-    args.push(...argv);
+    const args = workerLaunchArgs(worker, parent ? parent.address : null);
     try {
       const result = await options.hc(args);
       if (result?.code !== 0) {
@@ -2439,11 +2734,11 @@ async function restoreBackgroundWorkers(workers, options) {
           const live = currentTerminals().find(
             (terminal) =>
               (!terminal.state || terminal.state === "live") &&
-              String(terminal.parent || "").toLowerCase() === String(parent.address).toLowerCase() &&
+              underParent(terminal) &&
               sessionKey(terminalSessionPath(terminal) || "") === sessionKey(workerPath),
           );
           if (live || Date.now() >= until) return Boolean(live);
-          await new Promise((resolve) => setTimeout(resolve, 100));
+          await sleep(100);
         }
       })();
       if (launched) restored++;
@@ -2452,6 +2747,84 @@ async function restoreBackgroundWorkers(workers, options) {
     }
   }
   return restored;
+}
+
+/**
+ * Argument list for relaunching one saved OMP terminal as a background
+ * terminal: same parent (or none), same labels, kept by core so the next power
+ * cycle recovers it in place too. `--` ends hc's own options before the agent
+ * argv, whose flags would otherwise be read as hc's.
+ *
+ * @param {any} worker
+ * @param {string|null} parentAddress
+ * @returns {string[]}
+ */
+export function workerLaunchArgs(worker, parentAddress) {
+  const args = ["run", "--bg", "--json", "--keep"];
+  args.push(...(parentAddress ? ["--parent", parentAddress] : ["--no-parent"]));
+  if (worker.die_with_parent === false) args.push("--outlive-parent");
+  if (worker.notify === false) args.push("--no-notify");
+  if (worker.cwd) args.push("--cwd", worker.cwd);
+  for (const [key, value] of Object.entries(worker.labels || {})) {
+    args.push("--label", `${key}=${value}`);
+  }
+  if (worker.terminal_address) args.push("--label", `session-restore.from=${worker.terminal_address}`);
+  args.push("--", ...worker.argv);
+  return args;
+}
+
+/**
+ * Gives relaunched pane terminals back the labels (bunny.* ownership) their
+ * previous incarnation carried, and arms core keep. Panes are recreated by
+ * host commands that take no labels, so the terminal is found by its session.
+ *
+ * @param {object} session
+ * @param {object} options
+ * @returns {Promise<number>} terminals relabelled
+ */
+async function relabelRestoredPanes(session, options) {
+  if (typeof options.hc !== "function") return 0;
+  const getTerminals = typeof options.terminals === "function" ? options.terminals : () => [];
+  const waitMs = Number.isFinite(options.workerWaitMs) ? options.workerWaitMs : 10000;
+  const sessionKey = (value) => normalizePath(value).toLowerCase();
+  const pending = [];
+  for (const ws of session?.workspaces || []) {
+    for (const tab of ws?.tabs || []) {
+      for (const rec of Object.values(tab?.panes || {})) {
+        if (rec?.agent_session?.value && rec.labels && Object.keys(rec.labels).length > 0) pending.push(rec);
+      }
+    }
+  }
+  const until = Date.now() + waitMs;
+  let done = 0;
+  while (pending.length > 0) {
+    let live = [];
+    try {
+      const all = getTerminals();
+      live = (Array.isArray(all) ? all : []).filter((t) => !t.state || t.state === "live");
+    } catch {}
+    for (let i = pending.length - 1; i >= 0; i--) {
+      const rec = pending[i];
+      const key = sessionKey(rec.agent_session.value);
+      const matches = live.filter((t) => sessionKey(terminalSessionPath(t) || "") === key);
+      if (matches.length === 0) continue;
+      pending.splice(i, 1);
+      if (matches.length > 1) continue;
+      const address = matches[0].address;
+      const labels = Object.entries(rec.labels).map(([k, v]) => `${k}=${v}`);
+      if (rec.terminal && rec.terminal !== address) labels.push(`session-restore.from=${rec.terminal}`);
+      try {
+        await options.hc(["label", address, ...labels]);
+        await options.hc(["keep", address]);
+        done++;
+      } catch (error) {
+        console.warn("session-restore: relabelling a restored terminal failed", address, error);
+      }
+    }
+    if (pending.length === 0 || Date.now() >= until) break;
+    await sleep(100);
+  }
+  return done;
 }
 
 /**
@@ -2760,8 +3133,13 @@ export async function applySessionRestore(session, options = {}) {
       ...options,
       terminals: getTerminals,
     });
+    try {
+      await relabelRestoredPanes(session, { ...options, terminals: getTerminals });
+    } catch (err) {
+      console.warn("session-restore: relabelling restored panes failed", err);
+    }
     const expectedWorkers = (session.workers || []).filter(
-      (worker) => worker?.parent_session && worker?.agent_session?.value,
+      (worker) => worker?.restorable !== false && worker?.agent_session?.value,
     ).length;
     if (workersRestored < expectedWorkers) {
       return { success: false, spacesRestored, tabsRestored };

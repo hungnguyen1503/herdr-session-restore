@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Startup restore, the load retry and every worker wait used `setTimeout`, which
+  the herdr shell does not provide: the load threw on every boot, no session was
+  loaded, nothing was restored, and worker keep never armed. All delays and
+  deadlines now run on the host timer (`cx.timer`).
+- A teardown that drops panes while core still reports their terminals live no
+  longer shrinks the saved session; those tabs are carried forward until the
+  terminal itself ends.
+- Background OMP workers and parentless main agents labelled `bunny.role=chief`
+  are captured with their own session (found from the transcript written when
+  they started), original flags and labels. Restore relaunches them with `hc run
+  --keep`, their parent and `bunny.*` labels, and relabels restored panes so
+  Bunny ledgers can resolve them (`session-restore.from` records the old address).
 - Background OMP workers (and workers chained under workers) now survive a power
   cycle: the mod arms core `hc keep` on them while they run, so core recovers
   them in place under their recovered chief. Previously only pane terminals were

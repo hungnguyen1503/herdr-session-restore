@@ -22,7 +22,9 @@ import {
   armWorkerKeep,
   captureSession,
   decideSessionSave,
+  enrichTerminals,
   loadSessionWithRetry,
+  setTimerHost,
   withTimeout,
 } from "./model.js";
 import {
@@ -62,6 +64,7 @@ export class SessionRestore extends View {
     this.graceUntil = 0;
     // Background OMP workers already switched to core keep (see recordSessionState).
     this.workerKeep = { armed: new Set(), failures: new Map() };
+    this.terminalDetails = new Map();
     // Diagnostic record mirrored to the shared key session-restore:state so
     // the last startup decision is readable from outside the app.
     this.diag = {
@@ -79,6 +82,8 @@ export class SessionRestore extends View {
 
     // Guard all process and file side effects during herdr-app check
     if (!checking()) {
+      // The shell has no setTimeout: every delay and deadline runs on cx.timer.
+      setTimerHost(cx.timer);
       const flushState = () => {
         this.recordSessionState(true).catch(() => {});
       };
@@ -312,7 +317,7 @@ export class SessionRestore extends View {
       }
 
       const currentPanes = typeof panes === "function" ? panes() : [];
-      const currentTerminals = typeof terminals === "function" ? terminals() : [];
+      let currentTerminals = typeof terminals === "function" ? terminals() : [];
       const currentAgents = typeof agents === "function" ? agents() : [];
       const currentFocus = typeof focused === "function" ? focused() : null;
 
@@ -336,6 +341,19 @@ export class SessionRestore extends View {
         }
       }
 
+      // The brief terminal listing may omit argv, labels and start time.
+      try {
+        currentTerminals = await withTimeout(
+          enrichTerminals(currentTerminals, {
+            hc: !isFinalShutdown && typeof hc === "function" ? hc : null,
+            cache: this.terminalDetails,
+          }),
+          WORKER_KEEP_TIMEOUT_MS,
+          "enrichTerminals",
+        );
+      } catch (err) {
+        console.warn("session-restore: terminal detail lookup stalled", err);
+      }
       let ompHomeDir = "";
       try {
         if (typeof home === "function") ompHomeDir = home();
