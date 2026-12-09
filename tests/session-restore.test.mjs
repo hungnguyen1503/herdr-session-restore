@@ -905,7 +905,7 @@ test("discoverOmpSession bounds work with read cap (maxFiles)", async (t) => {
   assert.equal(inspectedFiles.length, 5);
 });
 
-test("antigravity agent launches plain agy", async () => {
+test("antigravity agent without a known conversation launches plain agy", async () => {
   // detectAgent recognizes antigravity and agy
   assert.equal(detectAgent({ app: "antigravity" }, null, null), "antigravity");
   assert.equal(detectAgent({ app: "agy" }, null, null), "antigravity");
@@ -915,12 +915,12 @@ test("antigravity agent launches plain agy", async () => {
     "antigravity",
   );
 
-  // resolveAgentSession produces plain record without inventing session path
+  // no folder to look in: a plain record, no invented conversation id
   const session = await resolveAgentSession(null, null, null, "antigravity");
   assert.deepEqual(session, {
     source: "herdr:antigravity",
     agent: "antigravity",
-    kind: "path",
+    kind: "id",
     value: null,
   });
 

@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Antigravity (`agy`) panes now resume their own conversation after a restart.
+  Their conversation id is read from agy's prompt history (newest conversation
+  in the pane's folder that no other pane holds) or from a `--conversation`/`--resume`
+  flag, and restore launches `agy --conversation <id>` instead of a fresh `agy`.
+- Startup load calls (primary read, snapshot listing and reads) each have their
+  own deadline, so one stalled host call degrades to the next fallback instead of
+  holding every save and the restore; `session-restore:state` gains `loadStep`,
+  which names the call in flight. A stalled primary `session.json` read is still
+  retried rather than bypassed, so saves never overwrite it with unrestored state.
+- Restoring into spaces that came back as bare shells relaunched only the first
+  dead agent tab: the repeat-boot guard counted the tabs the restore itself had
+  just created. It now counts the tabs present before the restore started.
 - Startup restore, the load retry and every worker wait used `setTimeout`, which
   the herdr shell does not provide: the load threw on every boot, no session was
   loaded, nothing was restored, and worker keep never armed. All delays and

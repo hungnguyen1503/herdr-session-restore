@@ -44,8 +44,9 @@ const SNAPSHOT_INTERVAL_MS = 30000;
 const SNAPSHOT_FILE_TICKS = 5;
 // Captures are held against the last good save for this long after a restore settles.
 const RESTORE_GRACE_MS = 120000;
-// A stalled host call must not pin the startup save hold forever.
-const STARTUP_LOAD_TIMEOUT_MS = 30000;
+// Every host call inside loadSession has its own shorter bound; this outer
+// deadline only backstops them, so the step that stalled is the one reported.
+const STARTUP_LOAD_TIMEOUT_MS = 60000;
 const STARTUP_LOAD_RETRY_MS = 30000;
 
 // Bounds one pass of arming core keep on workers so it cannot stall a save.
@@ -78,6 +79,7 @@ export class SessionRestore extends View {
       liveSpaces: null,
       savedWorkspaces: null,
       lastError: null,
+      loadStep: null,
     };
 
     // Guard all process and file side effects during herdr-app check
@@ -106,7 +108,7 @@ export class SessionRestore extends View {
       cx.spawn(async (cx) => {
         try {
           this.diag.stage = "loading";
-          const previous = await loadSessionWithRetry(loadSession, {
+          const previous = await loadSessionWithRetry(() => loadSession({ onStep: (step) => this.noteLoadStep(step) }), {
             timeoutMs: STARTUP_LOAD_TIMEOUT_MS,
             retryMs: STARTUP_LOAD_RETRY_MS,
             onFailure: (attempt, error) => {
@@ -260,6 +262,16 @@ export class SessionRestore extends View {
       }
     } catch {}
     return null;
+  }
+
+  /**
+   * Records the host call the startup load is in, so a stalled boot names it.
+   *
+   * @param {string} step
+   */
+  noteLoadStep(step) {
+    this.diag.loadStep = String(step);
+    this.flushDiagnostics();
   }
 
   /**

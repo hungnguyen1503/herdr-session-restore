@@ -11,6 +11,7 @@ import {
   clearRestoreMarker as modelClearRestoreMarker,
   isRestoreNeeded as modelIsRestoreNeeded,
   recordRestoreState as modelRecordRestoreState,
+  withTimeout,
 } from "./model.js";
 
 export {
@@ -91,6 +92,12 @@ export async function recordRestoreState(state, options = {}) {
 }
 
 const LOCAL_STORAGE_KEY = "herdr_session_backup";
+// Every host call in the startup load is bounded: a call that never settles
+// degrades to the next fallback (or, for the primary file, a retry) instead of
+// leaving saves held with no way to tell which call is stuck.
+const FILE_STEP_TIMEOUT_MS = 10000;
+const LIST_EXEC_TIMEOUT_MS = 8000;
+const SNAPSHOT_CANDIDATE_LIMIT = 20;
 
 /**
  * Normalizes Windows file paths with forward slashes for portability.
@@ -181,7 +188,7 @@ export async function listSnapshots(dir) {
             "-Command",
             `& { [Console]::OutputEncoding=[Text.Encoding]::UTF8; $files = Get-ChildItem -LiteralPath $args[0] -Filter 'session-*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending; foreach ($f in $files) { [Console]::Out.Write($f.FullName + [char]10) } } ${quoted}`,
           ],
-          {},
+          { timeout: LIST_EXEC_TIMEOUT_MS },
         );
         if (res?.stdout) {
           return res.stdout
@@ -194,7 +201,7 @@ export async function listSnapshots(dir) {
         const res = await exec(
           "sh",
           ["-c", 'find "$1" -maxdepth 1 -name "session-*.json" | sort -r', "sh", dir],
-          {},
+          { timeout: LIST_EXEC_TIMEOUT_MS },
         );
         if (res?.stdout) {
           return res.stdout
@@ -218,14 +225,24 @@ export async function listSnapshots(dir) {
  *
  * @returns {Promise<object|null>}
  */
-export async function loadLatestSnapshot() {
+export async function loadLatestSnapshot(onStep = () => {}, stepMs = FILE_STEP_TIMEOUT_MS) {
   const dirs = [getSnapshotsDir(), getLegacySnapshotsDir()].filter(Boolean);
   const candidateFiles = [];
 
-  for (const dir of dirs) {
-    const list = await listSnapshots(dir);
-    candidateFiles.push(...list);
-  }
+  // Each directory listing is its own host process; run them side by side and
+  // bound each, so one stalled listing cannot hold the whole load.
+  const lists = await Promise.all(
+    dirs.map(async (dir) => {
+      onStep(`list:${dir}`);
+      try {
+        return await withTimeout(listSnapshots(dir), stepMs, `list ${dir}`);
+      } catch (err) {
+        onStep(`list-failed:${dir}: ${err?.message || err}`);
+        return [];
+      }
+    }),
+  );
+  for (const list of lists) candidateFiles.push(...list);
 
   // Sort files descending by name/timestamp
   candidateFiles.sort((a, b) => {
@@ -234,11 +251,12 @@ export async function loadLatestSnapshot() {
     return nameB.localeCompare(nameA);
   });
 
-  for (const filePath of candidateFiles) {
+  for (const filePath of candidateFiles.slice(0, SNAPSHOT_CANDIDATE_LIMIT)) {
     try {
       let raw = null;
+      onStep(`read:${filePath}`);
       if (typeof readTextFile === "function") {
-        raw = await readTextFile(filePath);
+        raw = await withTimeout(readTextFile(filePath), stepMs, `read ${filePath}`);
       } else if (typeof process !== "undefined" && process?.versions?.node) {
         const fs = await import("fs/promises");
         raw = await fs.readFile(filePath, "utf-8");
@@ -269,18 +287,37 @@ export async function loadLatestSnapshot() {
  *
  * @returns {Promise<object|null>}
  */
-export async function loadSession() {
+export async function loadSession(options = {}) {
+  const onStep = typeof options.onStep === "function" ? options.onStep : () => {};
+  const stepMs = options.stepTimeoutMs ?? FILE_STEP_TIMEOUT_MS;
   const primaryPath = getSessionPath();
   let baseSession = null;
 
+  // Names the host call in flight, so a stalled boot shows which one hung.
+  const timed = async (name, ms, fn) => {
+    const started = Date.now();
+    onStep(`start:${name}`);
+    try {
+      const result = await withTimeout(Promise.resolve().then(fn), ms, name);
+      onStep(`done:${name} ${Date.now() - started}ms`);
+      return result;
+    } catch (err) {
+      onStep(`failed:${name} ${Date.now() - started}ms: ${err?.message || err}`);
+      throw err;
+    }
+  };
+  const stalled = (err) => /timed out after/.test(String(err?.message || err));
+
   try {
-    const raw = await readTextFile(primaryPath);
+    const raw = await timed("read session.json", stepMs, () => readTextFile(primaryPath));
     if (raw) {
       const parsed = JSON.parse(raw);
       if (isValidSession(parsed)) baseSession = parsed;
     }
-  } catch {
-    // Continue to fallbacks
+  } catch (err) {
+    // An unreadable primary is retried by the caller; falling through to
+    // older copies would restore stale state and then overwrite the good file.
+    if (stalled(err)) throw err;
   }
 
   // Fallback 1: LocalStorage
@@ -303,7 +340,7 @@ export async function loadSession() {
     const legacyPath = getLegacyRoamingPath();
     if (legacyPath) {
       try {
-        const rawLegacy = await readTextFile(legacyPath);
+        const rawLegacy = await timed("read legacy session.json", stepMs, () => readTextFile(legacyPath));
         if (rawLegacy) {
           const parsed = JSON.parse(rawLegacy);
           if (isValidSession(parsed)) baseSession = parsed;
@@ -314,8 +351,14 @@ export async function loadSession() {
     }
   }
 
-  // Scan snapshots for reconciliation or fallback
-  const latestSnapshot = await loadLatestSnapshot();
+  // Snapshots only repair lost agent sessions and labels. A stalled scan must
+  // not hold the restore: continue with the primary session alone.
+  let latestSnapshot = null;
+  try {
+    latestSnapshot = await timed("scan snapshots", stepMs * 2, () => loadLatestSnapshot(onStep, stepMs));
+  } catch {
+    latestSnapshot = null;
+  }
 
   let sessionResult = null;
   if (baseSession && latestSnapshot) {

@@ -480,6 +480,127 @@ export async function discoverOmpSession(target, options = {}) {
   return null;
 }
 
+const AGY_CONVERSATION_FLAGS = ["--conversation", "--resume", "-r"];
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const AGY_HISTORY_CACHE = { key: null, timestamp: 0, byWorkspace: new Map() };
+
+/**
+ * The agy conversation id carried by a saved value: a bare id, or a path to
+ * the conversation file (`<id>.db`). Anything else is not resumable.
+ *
+ * @param {any} value
+ * @returns {string|null}
+ */
+export function agyConversationId(value) {
+  if (typeof value !== "string" || !value) return null;
+  const match = UUID_RE.exec(value);
+  return match ? match[0].toLowerCase() : null;
+}
+
+/**
+ * The conversation id a running agy was started with (`--conversation <id>`,
+ * `--resume <id>`, `-r <id>` or the `=` forms), or null.
+ *
+ * @param {any} argv
+ * @returns {string|null}
+ */
+export function agyConversationFromArgv(argv) {
+  if (!Array.isArray(argv)) return null;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (typeof arg !== "string") continue;
+    if (AGY_CONVERSATION_FLAGS.includes(arg)) {
+      const id = agyConversationId(argv[i + 1]);
+      if (id) return id;
+    }
+    const eq = /^(?:--conversation|--resume|-r)=(.+)$/.exec(arg);
+    if (eq) {
+      const id = agyConversationId(eq[1]);
+      if (id) return id;
+    }
+  }
+  return null;
+}
+
+/**
+ * The command that brings an agy pane back: it continues its conversation when
+ * the id is known and starts fresh only when it is not.
+ *
+ * @param {object|null} agentSession
+ * @param {...any} argvSources Argv lists that may already carry the resume flag
+ * @returns {string[]}
+ */
+export function agyLaunchArgv(agentSession, ...argvSources) {
+  let id = agyConversationId(agentSession?.value);
+  for (const argv of argvSources) {
+    if (id) break;
+    id = agyConversationFromArgv(argv);
+  }
+  return id ? ["agy", "--conversation", id] : ["agy"];
+}
+
+/**
+ * Finds the agy conversation a pane was running from agy's own prompt
+ * history, which records the workspace and conversation id of every prompt.
+ * The newest conversation in the pane's folder that no other pane claimed wins.
+ *
+ * @param {{ cwd?: string }} target
+ * @param {object} [options] homeDir, agyHistoryPath, claimedSessions, ttlMs, maxAgeMs, bypassCache
+ * @returns {Promise<string|null>}
+ */
+export async function discoverAgySession(target, options = {}) {
+  if (!target?.cwd) return null;
+  let userHome = options.homeDir;
+  if (!userHome) {
+    try {
+      if (typeof os.homedir === "function") userHome = os.homedir();
+    } catch {}
+  }
+  const historyPath =
+    options.agyHistoryPath || (userHome ? `${normalizePath(userHome)}/.gemini/antigravity-cli/history.jsonl` : "");
+  if (!historyPath || typeof fs.readFile !== "function") return null;
+
+  const now = Date.now();
+  const ttlMs = options.ttlMs ?? 15000;
+  if (options.bypassCache || AGY_HISTORY_CACHE.key !== historyPath || now - AGY_HISTORY_CACHE.timestamp >= ttlMs) {
+    const byWorkspace = new Map();
+    try {
+      const text = await fs.readFile(historyPath, "utf-8");
+      for (const line of String(text).split("\n")) {
+        if (!line || !line.includes("conversationId")) continue;
+        let entry;
+        try {
+          entry = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const id = agyConversationId(entry?.conversationId);
+        if (!id || typeof entry.workspace !== "string") continue;
+        const key = normalizePath(entry.workspace).toLowerCase();
+        const stamp = Number(entry.timestamp) || 0;
+        const ids = byWorkspace.get(key) || new Map();
+        if (stamp >= (ids.get(id) ?? -1)) ids.set(id, stamp);
+        byWorkspace.set(key, ids);
+      }
+    } catch {
+      // No history: the pane relaunches as a fresh agy
+    }
+    AGY_HISTORY_CACHE.key = historyPath;
+    AGY_HISTORY_CACHE.timestamp = now;
+    AGY_HISTORY_CACHE.byWorkspace = byWorkspace;
+  }
+
+  const ids = AGY_HISTORY_CACHE.byWorkspace.get(normalizePath(target.cwd).toLowerCase());
+  if (!ids) return null;
+  const claimed = options.claimedSessions instanceof Set ? options.claimedSessions : null;
+  const cutoff = now - (options.maxAgeMs ?? 14 * 24 * 60 * 60 * 1000);
+  const ordered = [...ids.entries()].filter(([, stamp]) => stamp >= cutoff).sort((a, b) => b[1] - a[1]);
+  for (const [id] of ordered) {
+    if (!claimed || !claimed.has(id)) return id;
+  }
+  return null;
+}
+
 /**
  * Extract or reconstruct the agent_session object.
  *
@@ -573,11 +694,25 @@ export async function resolveAgentSession(pane, terminal, agentEntry, agentKind,
   }
 
   if (agentKind === "antigravity" || agentKind === "agy") {
+    const argvSources = [terminal?.foreground?.argv, terminal?.argv, pane?.argv, agentEntry?.run];
+    let id = null;
+    for (const argv of argvSources) {
+      id = agyConversationFromArgv(argv);
+      if (id) break;
+    }
+    const cwd = pane?.cwd || terminal?.cwd || options?.cwd;
+    if (!id && cwd && options?.discover !== false) {
+      try {
+        id = await discoverAgySession({ cwd }, options);
+      } catch {
+        // Fall back to a fresh agy
+      }
+    }
     return {
       source: "herdr:antigravity",
       agent: "antigravity",
-      kind: "path",
-      value: null,
+      kind: "id",
+      value: claim(id) || null,
     };
   }
 
@@ -606,7 +741,7 @@ export function resolveEffectiveArgv(pane, terminal, agentKind, agentSession) {
   }
 
   if (agentKind === "antigravity" || agentKind === "agy") {
-    return ["agy"];
+    return agyLaunchArgv(agentSession, pane?.argv, terminal?.foreground?.argv);
   }
 
   const fgArgv = terminal?.foreground?.argv;
@@ -1781,7 +1916,7 @@ export function resolvePaneArgv(pane) {
       return ["omp"];
     }
     if (agentSession.agent === "antigravity" || agentSession.source === "herdr:antigravity" || agentSession.agent === "agy") {
-      return ["agy"];
+      return agyLaunchArgv(agentSession, pane.argv);
     }
   }
 
@@ -1793,7 +1928,7 @@ export function resolvePaneArgv(pane) {
   }
 
   if (pane.agent === "antigravity" || pane.app === "antigravity" || pane.agent === "agy" || pane.app === "agy") {
-    return ["agy"];
+    return agyLaunchArgv(null, pane.argv);
   }
 
   if (Array.isArray(pane.argv) && pane.argv.length > 0) {
@@ -1919,7 +2054,7 @@ export function reconcileSessionWithSnapshot(session, snapshot) {
           } else if (p.agent_session?.agent === "omp" && p.agent_session?.value) {
             p.argv = ["omp", "--restore", p.agent_session.value];
           } else if (p.agent_session?.agent === "antigravity" || p.agent === "antigravity") {
-            p.argv = ["agy"];
+            p.argv = agyLaunchArgv(p.agent_session);
           } else if (p.agent === "omp") {
             p.argv = ["omp"];
           }
@@ -2394,6 +2529,9 @@ function isPristineIdleTab(tab, panesList, termList, agentList) {
 function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
   const tabs = Array.isArray(ws.tabs) ? ws.tabs : [];
   const liveTabs = Array.isArray(space.tabs) ? space.tabs : [];
+  // Counted before any tab is created: a live host list grows as relaunches
+  // land, and the repeat-boot guard must only see what earlier boots left.
+  const liveTabCountAtStart = liveTabs.length;
   if (tabs.length === 0) return { created: 0, closedIdle: false };
 
   const panesList = Array.isArray(liveContext.panes) ? liveContext.panes : [];
@@ -2537,7 +2675,7 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
     // Repeat-boot guard: a live tab count beyond the saved set means an
     // earlier boot already seeded the replacement (and omp failed to stay
     // up). Retrying would append one more shell every boot.
-    if (liveTabs.length > tabs.length) continue;
+    if (liveTabCountAtStart > tabs.length) continue;
     const primary = firstPaneOf(s.tab);
     const tabFolder = primary?.cwd || ws.identity_cwd || undefined;
     const tabTitle =
