@@ -539,6 +539,42 @@ export function agyLaunchArgv(agentSession, ...argvSources) {
   return id ? ["agy", "--conversation", id] : ["agy"];
 }
 
+const AGY_HISTORY_TAIL_BYTES = 1024 * 1024;
+
+/**
+ * Reads agy's prompt history, newest entries last. The file grows past the
+ * host's 1 MiB read ceiling, and a head slice would hand back the OLDEST
+ * conversations as the latest, so read the tail when the runtime can seek and
+ * refuse a whole-file read that came back short of the file's size.
+ *
+ * @param {string} file
+ * @returns {Promise<string>}
+ */
+async function readAgyHistory(file) {
+  if (typeof fs.open === "function" && typeof fs.stat === "function") {
+    const size = (await fs.stat(file)).size;
+    if (typeof size === "number" && size > AGY_HISTORY_TAIL_BYTES) {
+      const handle = await fs.open(file, "r");
+      try {
+        const buffer = new Uint8Array(AGY_HISTORY_TAIL_BYTES);
+        const { bytesRead } = await handle.read(buffer, 0, AGY_HISTORY_TAIL_BYTES, size - AGY_HISTORY_TAIL_BYTES);
+        const tail = new TextDecoder().decode(buffer.subarray(0, bytesRead));
+        return tail.slice(tail.indexOf("\n") + 1); // the first line is cut mid-entry
+      } finally {
+        await handle.close();
+      }
+    }
+  }
+  const text = String(await fs.readFile(file, "utf-8"));
+  if (typeof fs.stat === "function") {
+    const size = (await fs.stat(file)).size;
+    if (typeof size === "number" && text.length < size / 2) {
+      throw new Error("agy history read came back truncated");
+    }
+  }
+  return text;
+}
+
 /**
  * Finds the agy conversation a pane was running from agy's own prompt
  * history, which records the workspace and conversation id of every prompt.
@@ -565,7 +601,7 @@ export async function discoverAgySession(target, options = {}) {
   if (options.bypassCache || AGY_HISTORY_CACHE.key !== historyPath || now - AGY_HISTORY_CACHE.timestamp >= ttlMs) {
     const byWorkspace = new Map();
     try {
-      const text = await fs.readFile(historyPath, "utf-8");
+      const text = await readAgyHistory(historyPath);
       for (const line of String(text).split("\n")) {
         if (!line || !line.includes("conversationId")) continue;
         let entry;

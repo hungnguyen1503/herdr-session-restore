@@ -14,10 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the pane's folder that no other pane holds) or from a `--conversation`/`--resume`
   flag, and restore launches `agy --conversation <id>` instead of a fresh `agy`.
 - Startup load calls (primary read, snapshot listing and reads) each have their
-  own deadline, so one stalled host call degrades to the next fallback instead of
-  holding every save and the restore; `session-restore:state` gains `loadStep`,
-  which names the call in flight. A stalled primary `session.json` read is still
-  retried rather than bypassed, so saves never overwrite it with unrestored state.
+  own deadline, and `session-restore:state` gains `loadStep`, which names the call
+  in flight. A stalled snapshot scan degrades to the primary session. A stalled
+  primary `session.json` read is surfaced with its step named and retried while
+  saves stay held, so the last good session is never overwritten by unrestored state.
 - Restoring into spaces that came back as bare shells relaunched only the first
   dead agent tab: the repeat-boot guard counted the tabs the restore itself had
   just created. It now counts the tabs present before the restore started.

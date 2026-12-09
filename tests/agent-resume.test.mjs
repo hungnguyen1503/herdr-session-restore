@@ -264,3 +264,14 @@ test("boot with spaces already restored as bare shells still resumes omp and agy
     JSON.stringify(["omp", "--restore", OMP_SESSION]),
   ]);
 });
+
+test("agy discovery reads the tail of a history larger than the host read cap", async (t) => {
+  const home = tempHome(t);
+  const now = Date.now();
+  // Older conversation first, then enough filler to push the file past 1 MiB, newest last.
+  const filler = Array.from({ length: 12000 }, (_, i) => promptAt(AGY_OTHER_ID, now - 900000 + i, "C:\\filler\\" + "x".repeat(60)));
+  writeAgyHistory(home, [promptAt(AGY_OTHER_ID, now - 800000), ...filler, promptAt(AGY_ID, now - 100)]);
+  const file = path.join(home, ".gemini", "antigravity-cli", "history.jsonl");
+  assert.ok(fs.statSync(file).size > 1024 * 1024);
+  assert.equal(await discoverAgySession({ cwd: FOLDER }, { homeDir: home, bypassCache: true }), AGY_ID);
+});
