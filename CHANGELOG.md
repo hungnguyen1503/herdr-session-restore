@@ -12,9 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Workers whose chief was no longer running (closed tab) were only counted as
   orphaned. Restore now relaunches the saved chief session first (its saved
   launch record, else `omp --restore <transcript>` in the transcript's cwd, or
-  `agy --conversation`), once, then the workers parents-first under it. A chief
-  whose transcript is gone, or whose launch fails, still leaves its workers
-  orphaned. Workers skipped on purpose (ambiguous or already-live sessions) are
+  `agy --conversation`), once, then the workers parents-first under it. Only a
+  chief whose transcript is gone leaves its workers orphaned; a failed chief
+  launch stays unfinished, so the restore marker is not written and the next
+  start retries. Workers skipped on purpose (ambiguous or already-live sessions) are
   now reported as `workersSkipped` instead of vanishing from the tally.
 
 - Workers did not come back after a reboot while the restore reported success.

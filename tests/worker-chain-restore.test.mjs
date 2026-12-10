@@ -374,8 +374,9 @@ test("a chief that cannot be relaunched leaves its workers orphaned; skipped wor
       return { code: 1, stderr: "boom" };
     };
     const result = await applySessionRestore(sessionOf([orphan]), host.options);
-    assert.equal(result.workersOrphaned, 1);
+    assert.equal(result.workersOrphaned, 0, "a failed chief launch is retryable, not an orphan");
     assert.equal(result.chiefsRestored, 0);
+    assert.equal(result.success, false, "an unfinished restore must not write the success marker");
     assert.equal(host.launches.length, 1, "only the chief launch was tried");
 
     // A live sessionless OMP under the same parent may be the worker itself: skipped, and counted.
@@ -385,6 +386,64 @@ test("a chief that cannot be relaunched leaves its workers orphaned; skipped wor
     assert.deepEqual(sameParent.launches, []);
     assert.equal(skipped.workersSkipped, 1);
     assert.equal(skipped.workersExpected, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// The snapshot that failed live had 14 workers under 6 chiefs that were not
+// running, plus chiefs with transcripts. The restore marker must neither hide
+// a recoverable chief from the next start nor re-open for a chief that is gone.
+test("repeat-boot gate stays open for a relaunchable chief that is not running and retries until it comes back", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chief-"));
+  try {
+    const chiefs = ["a", "b", "c"].map((name) => {
+      const file = path.join(dir, `${name}.jsonl`).replaceAll("\\", "/");
+      fs.writeFileSync(file, `${JSON.stringify({ type: "session", id: name, cwd: FOLDER })}\n`);
+      return file;
+    });
+    const gone = path.join(dir, "gone.jsonl").replaceAll("\\", "/");
+    const workers = [
+      ...chiefs.flatMap((chief, i) => [0, 1, 2, 3].map((n) => savedWorker(`C:/sessions/w-${i}-${n}.jsonl`, chief))),
+      savedWorker("C:/sessions/w-gone.jsonl", gone),
+    ];
+    const session = sessionOf(workers);
+    const timestamp = session.timestamp;
+    const host = liveHost();
+    const base = { ...host.options, force: false, shared: () => ({ appliedTimestamp: timestamp, sessionTimestamp: timestamp, appliedWorkspaces: 1, version: 1 }) };
+
+    const gate = {
+      shared: base.shared,
+      terminals: () => [{ address: "chief-term", state: "live", agent: "omp", argv: ompArgv(CHIEF) }],
+      spaces: () => [{ id: "space", tabs: [] }],
+      panes: () => [{ pane: "p1", tab: "t1", terminal: "chief-term" }],
+      agents: () => [],
+    };
+    assert.equal(await isRestoreNeeded(session, gate), true, "chiefs with transcripts are not running: still needed");
+    assert.equal(await isRestoreNeeded({ ...sessionOf([savedWorker("C:/sessions/w-gone.jsonl", gone)]), timestamp }, gate), false, "a chief whose transcript is gone never reopens it");
+
+    // First attempt: the host refuses every launch. Nothing is orphaned or accounted, success stays false.
+    const failing = await applySessionRestore(session, { ...base, force: true, hc: async () => ({ code: 1, stderr: "boom" }) });
+    assert.equal(failing.success, false);
+    assert.equal(failing.workersOrphaned, 1, "only the worker whose transcript is gone is an orphan");
+    assert.equal(failing.workersRestored, 0);
+
+    // Next start: launches work; every chief then its workers, once.
+    const ok = await applySessionRestore(session, { ...host.options, force: true, hc: async (args) => {
+      const dash = args.indexOf("--");
+      const argv = args.slice(dash + 1);
+      host.terminals.push({ address: `launched-${host.launches.push(args)}`, state: "live", parent: args.includes("--parent") ? args[args.indexOf("--parent") + 1] : undefined, argv, foreground: { name: "omp.exe", argv } });
+      return { code: 0, stdout: "", stderr: "" };
+    } });
+    assert.equal(ok.chiefsRestored, 3);
+    assert.equal(ok.workersRestored, 12);
+    assert.equal(ok.workersOrphaned, 1);
+    assert.equal(ok.success, true);
+    assert.equal(host.launches.length, 15);
+    assert.equal(await isRestoreNeeded(session, base), false, "once chiefs and workers run, the gate closes");
+    assert.equal(await isRestoreNeeded(session, gate), true, "a host where the chiefs died again reopens it");
+    const again = await applySessionRestore(session, { ...host.options, force: true, hc: async () => { throw new Error("must not launch"); } });
+    assert.equal(again.workersRestored, 12);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

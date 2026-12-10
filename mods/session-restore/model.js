@@ -2525,9 +2525,13 @@ export async function isRestoreNeeded(session, options = {}) {
             const parentKey = sessionKey(worker.parent_session);
             const workerKey = sessionKey(worker.agent_session.value);
             const parents = activeTerminals.filter((terminal) => terminalSessionKey(terminal) === parentKey);
-            // A parent that is not running cannot adopt its worker (the
-            // restore counts those as orphaned), so it does not keep the gate open.
-            if (parents.length === 0) continue;
+            // A parent that is not running is relaunched by the restore, so
+            // the gate stays open; one that can never be relaunched cannot
+            // adopt its worker (the restore counts it orphaned) and does not.
+            if (parents.length === 0) {
+              if (await chiefLaunchSpec(worker)) return true;
+              continue;
+            }
             const workers = activeTerminals.filter((terminal) => terminalSessionKey(terminal) === workerKey);
             if (
               parents.length !== 1 || workers.length !== 1 ||
@@ -2970,6 +2974,41 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
 }
 
 /**
+ * Launch record for a saved worker's chief when no terminal runs it: the saved
+ * record, else the transcript's own cwd (OMP) or conversation id (agy). Null
+ * when the chief can never be relaunched (transcript missing, unreadable).
+ *
+ * @param {any} worker
+ * @returns {Promise<object|null>}
+ */
+async function chiefLaunchSpec(worker) {
+  const parentPath = worker?.parent_session;
+  if (!parentPath) return null;
+  const saved = worker.parent_record;
+  const hasSaved = saved && Array.isArray(saved.argv) && saved.argv.length > 0;
+  const spec = (extra) => ({
+    die_with_parent: false,
+    notify: false,
+    machine: worker.machine,
+    terminal_address: worker.parent_address,
+    ...extra,
+  });
+  if (/\.jsonl$/i.test(parentPath)) {
+    try {
+      const { sessionRecord } = parseOmpSessionHeader(await readSessionHead(parentPath, 4096));
+      if (!sessionRecord) return null;
+      if (hasSaved) return { ...saved, terminal_address: worker.parent_address };
+      return spec({ argv: ["omp", "--restore", parentPath], cwd: sessionRecord.cwd || worker.cwd });
+    } catch {
+      return null;
+    }
+  }
+  if (hasSaved) return { ...saved, terminal_address: worker.parent_address };
+  const id = agyConversationId(parentPath);
+  return id ? spec({ argv: ["agy", "--conversation", id], cwd: worker.cwd }) : null;
+}
+
+/**
  * Relaunches the saved background workers (OMP and agy, local and remote)
  * under the live terminal that runs their parent's session.
  *
@@ -3050,42 +3089,14 @@ async function restoreBackgroundWorkers(session, options) {
   // Chief sessions nothing else brings back: launched once each, never again
   // while a live terminal already runs the session (re-runs find it).
   const chiefOutcome = new Map();
-  const chiefSpec = async (worker) => {
-    const parentPath = worker.parent_session;
-    const saved = worker.parent_record;
-    if (saved && Array.isArray(saved.argv) && saved.argv.length > 0) return { ...saved, terminal_address: worker.parent_address };
-    if (/\.jsonl$/i.test(parentPath)) {
-      try {
-        const { sessionRecord } = parseOmpSessionHeader(await readSessionHead(parentPath, 4096));
-        if (!sessionRecord) return null;
-        return {
-          argv: ["omp", "--restore", parentPath],
-          cwd: sessionRecord.cwd || worker.cwd,
-          die_with_parent: false,
-          notify: false,
-          machine: worker.machine,
-          terminal_address: worker.parent_address,
-        };
-      } catch {
-        return null;
-      }
-    }
-    const id = agyConversationId(parentPath);
-    if (!id) return null;
-    return {
-      argv: ["agy", "--conversation", id],
-      cwd: worker.cwd,
-      die_with_parent: false,
-      notify: false,
-      machine: worker.machine,
-      terminal_address: worker.parent_address,
-    };
-  };
   const relaunchChief = async (key, worker) => {
     if (chiefOutcome.has(key)) return chiefOutcome.get(key) === "launched";
+    const spec = await chiefLaunchSpec(worker);
+    if (!spec) {
+      chiefOutcome.set(key, "unrecoverable");
+      return false;
+    }
     chiefOutcome.set(key, "failed");
-    const spec = await chiefSpec(worker);
-    if (!spec) return false;
     try {
       const launched = await options.hc(workerLaunchArgs(spec, null));
       if (launched?.code !== 0) {
@@ -3129,8 +3140,10 @@ async function restoreBackgroundWorkers(session, options) {
         if (await relaunchChief(parentKey, worker)) found = await waitForSession(parentKey);
       }
       if (!found.terminal?.address) {
-        if (chiefOutcome.get(parentKey) === "launched") result.skipped++;
-        else if (!arriving.has(parentKey)) result.orphaned++;
+        // Only a chief that can never be relaunched makes its workers orphans.
+        // A failed launch or a chief that has not appeared yet stays unaccounted,
+        // so the restore marker is not written and the next start retries.
+        if (chiefOutcome.get(parentKey) === "unrecoverable") result.orphaned++;
         continue;
       }
       parent = found.terminal;
