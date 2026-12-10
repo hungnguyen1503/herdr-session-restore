@@ -1362,6 +1362,10 @@ function carryLivePanes(workspaces, previous, terminalMap, paneTerminalIds, pane
   }
 }
 
+// A pane the host launched through a shell wrapper carries the agent command
+// as ONE argument: pwsh -NoExit -Command "& 'omp' '--restore' 'C:/x/s.jsonl'".
+const SHELL_RESUME_PATTERN = /--(?:restore|resume)['"]?\s+(?:'([^']+)'|"([^"]+)"|(\S+))/;
+
 function terminalSessionPath(terminal) {
   if (typeof terminal?.agent_session?.value === "string") return terminal.agent_session.value;
   for (const argv of [terminal?.foreground?.argv, terminal?.argv]) {
@@ -1370,8 +1374,18 @@ function terminalSessionPath(terminal) {
     if (resumeIdx !== -1 && typeof argv[resumeIdx + 1] === "string") return argv[resumeIdx + 1];
     const pathArg = argv.find((arg) => typeof arg === "string" && arg.endsWith(".jsonl"));
     if (pathArg) return pathArg;
+    for (const arg of argv) {
+      if (typeof arg !== "string" || !arg.includes(" ")) continue;
+      const wrapped = SHELL_RESUME_PATTERN.exec(arg);
+      const value = wrapped && (wrapped[1] || wrapped[2] || wrapped[3]);
+      if (value && value.endsWith(".jsonl")) return value;
+    }
   }
   return null;
+}
+
+function sessionIdentity(path) {
+  return typeof path === "string" && path ? normalizePath(path).toLowerCase() : "";
 }
 
 
@@ -2590,6 +2604,7 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
       folder: tabFolderId(p1?.cwd || ws.identity_cwd),
       agent: agentProgramFromArgv(argv),
       argv,
+      session: sessionIdentity(terminalSessionPath(p1) || terminalSessionPath({ argv })),
     };
   });
 
@@ -2615,6 +2630,9 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
       folder: tabFolderId(p?.cwd),
       agent: agentProgramFromDetected(agent),
       isShell: !agentProgramFromDetected(agent) && isIdleShell(shellName),
+      session: sessionIdentity(
+        terminalSessionPath(p) || terminalSessionPath(term) || terminalSessionPath(ag),
+      ),
     };
   });
 
@@ -2670,11 +2688,17 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
   const isOpaque = (lt) => !lt.name && !lt.folder && !lt.agent;
   for (const s of saved) {
     if (usedSaved.has(s.idx)) continue;
+    // Two agent tabs that both name a session are the same tab only when the
+    // sessions are the same: a different live session is another conversation
+    // (the chief started after a reboot is not the saved chief's tab).
+    const otherSession = (lt) => Boolean(s.session && lt.session && s.session !== lt.session);
     const attempts = s.agent
       ? [
-          (lt) => lt.agent === s.agent && lt.folder && s.folder && lt.folder === s.folder,
+          (lt) => lt.agent === s.agent && Boolean(s.session) && lt.session === s.session,
+          (lt) => lt.agent === s.agent && !otherSession(lt) && lt.folder && s.folder && lt.folder === s.folder,
           (lt) =>
             lt.agent === s.agent &&
+            !otherSession(lt) &&
             !(lt.folder && s.folder && lt.folder !== s.folder && !(underRoot(s.folder) && underRoot(lt.folder))),
           // A bare shell at the saved folder is the tab the agent died in.
           (lt) => !lt.agent && lt.isShell && lt.folder && s.folder && lt.folder === s.folder,
@@ -3019,6 +3043,7 @@ export async function applySessionRestore(session, options = {}) {
   }
 
   let spacesRestored = 0;
+  let spacesMatched = 0;
   let tabsRestored = 0;
 
   const runCmd = typeof options.run === "function" ? options.run : () => {};
@@ -3081,6 +3106,7 @@ export async function applySessionRestore(session, options = {}) {
           (s) => getWorkspaceKey(s, liveContext) === wsKey,
         );
         if (existingSpace) {
+          spacesMatched++;
           restoredSpaceIds.push(existingSpace.id);
           try {
             const rec = reconcileTabsIntoSpace(ws, existingSpace, liveContext, runCmd);
@@ -3315,8 +3341,11 @@ export async function applySessionRestore(session, options = {}) {
     const expectedWorkers = (session.workers || []).filter(
       (worker) => worker?.restorable !== false && worker?.agent_session?.value,
     ).length;
+    // Spaces that were already live count as handled: spacesRestored only
+    // counts spaces this run created, so 0 does not mean nothing was applied.
+    const tally = { spacesMatched, workersRestored, workersExpected: expectedWorkers };
     if (workersRestored < expectedWorkers) {
-      return { success: false, spacesRestored, tabsRestored };
+      return { success: false, spacesRestored, tabsRestored, ...tally };
     }
 
 
@@ -3341,6 +3370,7 @@ export async function applySessionRestore(session, options = {}) {
       success: true,
       spacesRestored,
       tabsRestored,
+      ...tally,
     };
   } catch (error) {
     console.error("session-restore: error during restoration", error);

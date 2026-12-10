@@ -484,3 +484,131 @@ test("worker restore refuses ambiguous parents, duplicate workers, and unresolve
     assert.deepEqual(launches, []);
   }
 });
+
+// Measured live 2026-12-10: core survived the app restart, the chief started by
+// hand held the first tab, and the restore (a) matched that fresh chief to the
+// saved chief's tab, so the saved chief was never relaunched, and (b) could not
+// read the session of tabs the host launched through `pwsh -Command "& 'omp'
+// '--restore' '<path>'"`, so the workers under them were never relaunched and
+// every boot reported failure.
+test("restore relaunches a saved chief whose tab is held by another session and resolves shell-wrapped parents", async () => {
+  const folder = "C:/project";
+  const oldChief = "C:/sessions/old-chief.jsonl";
+  const newChief = "C:/sessions/new-chief.jsonl";
+  const jobPath = "C:/sessions/job.jsonl";
+  const workerPath = "C:/sessions/job-worker.jsonl";
+  const savedTab = (id, name, sessionPath) => ({
+    id,
+    custom_name: name,
+    panes: {
+      1: {
+        id: `${id}-pane`,
+        cwd: folder,
+        label: name,
+        argv: ["omp", "--restore", sessionPath],
+        agent: "omp",
+        agent_session: { agent: "omp", kind: "path", value: sessionPath },
+      },
+    },
+  });
+  const session = {
+    version: 3,
+    workspaces: [{
+      id: "saved",
+      custom_name: "chief",
+      identity_cwd: folder,
+      tabs: [savedTab("s1", "CHEETA", oldChief), savedTab("s2", "JOB", jobPath)],
+    }],
+    workers: [{
+      parent_session: jobPath,
+      agent: "omp",
+      agent_session: { agent: "omp", kind: "path", value: workerPath },
+      argv: ["omp", "--restore", workerPath],
+      cwd: folder,
+    }],
+  };
+  const spaces = [{
+    id: "space",
+    name: "chief",
+    named: true,
+    folder,
+    tabs: [
+      { id: "t1", name: "Fresh chief", named: true },
+      { id: "t2", name: "JOB", named: true },
+    ],
+  }];
+  const panes = [
+    { pane: "p1", tab: "t1", cwd: folder, terminal: "term-new", agent_session: { agent: "omp", kind: "path", value: newChief } },
+    { pane: "p2", tab: "t2", cwd: folder, terminal: "term-job" },
+  ];
+  const terminals = [
+    { address: "term-new", state: "live", agent: "omp", argv: ["nu.exe"] },
+    {
+      address: "term-job",
+      state: "live",
+      agent: "omp",
+      argv: ["pwsh.exe", "-NoExit", "-Command", `& 'omp' '--restore' '${jobPath}'`],
+    },
+  ];
+  const commands = [];
+  const launches = [];
+  const result = await applySessionRestore(session, {
+    force: true,
+    run: (cmd, args) => { commands.push({ cmd, args }); },
+    spaces: () => spaces,
+    panes: () => panes,
+    terminals: () => terminals,
+    agents: () => [],
+    focused: () => null,
+    hc: async (args) => {
+      launches.push(args);
+      terminals.push({ address: "term-worker", parent: "term-job", state: "live", argv: ["omp", "--restore", workerPath] });
+      return { code: 0 };
+    },
+    workerWaitMs: 50,
+  });
+
+  const tabNews = commands.filter((c) => c.cmd === "tab.new");
+  assert.equal(tabNews.length, 1, "only the saved chief tab is missing");
+  assert.equal(tabNews[0].args.name, "CHEETA");
+  assert.deepEqual(tabNews[0].args.argv, ["omp", "--restore", oldChief]);
+  assert.equal(commands.filter((c) => c.cmd === "tab.close").length, 0, "the live chief is never closed");
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0][launches[0].indexOf("--parent") + 1], "term-job");
+  assert.equal(result.success, true);
+  assert.equal(result.spacesRestored, 0);
+  assert.equal(result.spacesMatched, 1, "a reconciled space is reported as matched");
+  assert.equal(result.workersRestored, 1);
+  assert.equal(result.workersExpected, 1);
+});
+
+test("a live agent tab whose session is unknown still counts as the saved tab at the same folder", async () => {
+  const folder = "C:/project";
+  const saved = "C:/sessions/saved.jsonl";
+  const session = {
+    version: 3,
+    workspaces: [{
+      id: "saved",
+      custom_name: "chief",
+      identity_cwd: folder,
+      tabs: [{
+        id: "s1",
+        custom_name: "Saved name",
+        panes: { 1: { id: "p", cwd: folder, label: "x", argv: ["omp", "--restore", saved], agent: "omp" } },
+      }],
+    }],
+  };
+  const spaces = [{ id: "space", name: "chief", named: true, folder, tabs: [{ id: "t1", name: "Renamed", named: true }] }];
+  const commands = [];
+  const result = await applySessionRestore(session, {
+    force: true,
+    run: (cmd, args) => { commands.push({ cmd, args }); },
+    spaces: () => spaces,
+    panes: () => [{ pane: "p1", tab: "t1", cwd: folder, terminal: "term-1" }],
+    terminals: () => [{ address: "term-1", state: "live", agent: "omp", argv: ["nu.exe"] }],
+    agents: () => [],
+    focused: () => null,
+  });
+  assert.equal(result.success, true);
+  assert.equal(commands.filter((c) => c.cmd === "tab.new").length, 0);
+});

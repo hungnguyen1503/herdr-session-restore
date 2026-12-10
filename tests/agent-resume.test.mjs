@@ -190,6 +190,24 @@ test("startup load: a stalled snapshot scan degrades to the primary session and 
   assert.ok(steps.some((step) => step.startsWith("list-failed:") && step.includes("timed out")), steps.join("\n"));
 });
 
+test("startup load: a stalled snapshot read stops the scan at one budget instead of queueing every candidate", async () => {
+  const names = Array.from({ length: 20 }, (_, i) => `session-${String(1000 + i)}-0.json`);
+  hostStub(
+    [["session.json", savedSession], ...names.map((name) => [`session-snapshots/${name}`, savedSession])],
+    [],
+  );
+  globalThis.__herdrStub.stdout = names.map((name) => `C:/stub-home/session-snapshots/${name}`).join("\n");
+  globalThis.__herdrStub.hang.add("readTextFileSnapshots");
+  const { loadSession } = await import("../mods/session-restore/storage.js");
+  const steps = [];
+  const started = Date.now();
+  const session = await loadSession({ stepTimeoutMs: 150, onStep: (step) => steps.push(step) });
+  assert.equal(session.timestamp, 1);
+  assert.ok(Date.now() - started < 700, `scan took ${Date.now() - started}ms`);
+  assert.equal(steps.filter((step) => step.startsWith("read:")).length, 1, steps.join("\n"));
+  assert.ok(steps.some((step) => step.startsWith("read-failed:")), steps.join("\n"));
+});
+
 test("startup load: a stalled primary read with no mirror rejects (so saves stay held) and names the stuck call", async () => {
   hostStub([["session.json", savedSession]], ["readTextFile"]);
   const { loadSession } = await import("../mods/session-restore/storage.js");

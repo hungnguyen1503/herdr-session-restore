@@ -226,23 +226,27 @@ export async function listSnapshots(dir) {
  * @returns {Promise<object|null>}
  */
 export async function loadLatestSnapshot(onStep = () => {}, stepMs = FILE_STEP_TIMEOUT_MS) {
+  // One budget for the whole scan: it only repairs the primary session, so it
+  // must finish (or give up) well inside the caller's own deadline.
+  const deadline = Date.now() + stepMs;
+  const remaining = () => Math.max(1, deadline - Date.now());
+  const stalled = (err) => /timed out after/.test(String(err?.message || err));
   const dirs = [getSnapshotsDir(), getLegacySnapshotsDir()].filter(Boolean);
-  const candidateFiles = [];
 
-  // Each directory listing is its own host process; run them side by side and
-  // bound each, so one stalled listing cannot hold the whole load.
-  const lists = await Promise.all(
-    dirs.map(async (dir) => {
-      onStep(`list:${dir}`);
-      try {
-        return await withTimeout(listSnapshots(dir), stepMs, `list ${dir}`);
-      } catch (err) {
-        onStep(`list-failed:${dir}: ${err?.message || err}`);
-        return [];
-      }
-    }),
-  );
-  for (const list of lists) candidateFiles.push(...list);
+  // Both folders receive every snapshot, so the legacy one is only worth a
+  // second host process when the primary one has nothing.
+  let candidateFiles = [];
+  for (const dir of dirs) {
+    onStep(`list:${dir}`);
+    try {
+      candidateFiles = await withTimeout(listSnapshots(dir), remaining(), `list ${dir}`);
+    } catch (err) {
+      onStep(`list-failed:${dir}: ${err?.message || err}`);
+      candidateFiles = [];
+    }
+    if (candidateFiles.length > 0) break;
+    if (Date.now() >= deadline) return null;
+  }
 
   // Sort files descending by name/timestamp
   candidateFiles.sort((a, b) => {
@@ -252,11 +256,12 @@ export async function loadLatestSnapshot(onStep = () => {}, stepMs = FILE_STEP_T
   });
 
   for (const filePath of candidateFiles.slice(0, SNAPSHOT_CANDIDATE_LIMIT)) {
+    if (Date.now() >= deadline) return null;
     try {
       let raw = null;
       onStep(`read:${filePath}`);
       if (typeof readTextFile === "function") {
-        raw = await withTimeout(readTextFile(filePath), stepMs, `read ${filePath}`);
+        raw = await withTimeout(readTextFile(filePath), remaining(), `read ${filePath}`);
       } else if (typeof process !== "undefined" && process?.versions?.node) {
         const fs = await import("fs/promises");
         raw = await fs.readFile(filePath, "utf-8");
@@ -270,8 +275,13 @@ export async function loadLatestSnapshot(onStep = () => {}, stepMs = FILE_STEP_T
           return parsed;
         }
       }
-    } catch {
-      // Try next snapshot
+    } catch (err) {
+      // A stalled host read will stall the next one too: stop, do not queue more.
+      if (stalled(err)) {
+        onStep(`read-failed:${filePath}: ${err?.message || err}`);
+        return null;
+      }
+      // Otherwise try the next snapshot
     }
   }
 
@@ -288,7 +298,13 @@ export async function loadLatestSnapshot(onStep = () => {}, stepMs = FILE_STEP_T
  * @returns {Promise<object|null>}
  */
 export async function loadSession(options = {}) {
-  const onStep = typeof options.onStep === "function" ? options.onStep : () => {};
+  const emit = typeof options.onStep === "function" ? options.onStep : () => {};
+  // Remembered so a failed step can say which inner call it was waiting on.
+  let lastStep = "";
+  const onStep = (step) => {
+    lastStep = String(step);
+    emit(step);
+  };
   const stepMs = options.stepTimeoutMs ?? FILE_STEP_TIMEOUT_MS;
   const primaryPath = getSessionPath();
   let baseSession = null;
@@ -302,7 +318,7 @@ export async function loadSession(options = {}) {
       onStep(`done:${name} ${Date.now() - started}ms`);
       return result;
     } catch (err) {
-      onStep(`failed:${name} ${Date.now() - started}ms: ${err?.message || err}`);
+      onStep(`failed:${name} ${Date.now() - started}ms: ${err?.message || err} (last step: ${lastStep})`);
       throw err;
     }
   };

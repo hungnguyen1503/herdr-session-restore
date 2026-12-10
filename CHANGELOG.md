@@ -19,6 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   primary `session.json` read now falls back to the localStorage mirror (written
   before the file on every save) so the restore still runs; with no mirror it is
   retried while saves stay held, so the last good session is never overwritten.
+- A restore after the app restarted over a surviving core relaunched nothing for
+  the saved chief: the chief the user had started by hand held its first tab, and
+  tab matching took any live agent tab in the same folder for it. Agent tabs that
+  both name a session now match only when the sessions are the same. Parents
+  started through `pwsh -Command "& 'omp' '--restore' …"` are now recognised by
+  that argument, so the workers under them are relaunched instead of the restore
+  reporting failure on every boot. `session-restore:state` gains `spacesMatched`,
+  `workersRestored` and `workersExpected` under `restored`.
+- The startup snapshot scan shares one time budget, lists only the primary
+  snapshot folder unless it is empty, and stops at the first stalled read.
+  A failed load step reports the call it was waiting on.
 - Restoring into spaces that came back as bare shells relaunched only the first
   dead agent tab: the repeat-boot guard counted the tabs the restore itself had
   just created. It now counts the tabs present before the restore started.
