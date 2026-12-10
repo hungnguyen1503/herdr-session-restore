@@ -190,12 +190,25 @@ test("startup load: a stalled snapshot scan degrades to the primary session and 
   assert.ok(steps.some((step) => step.startsWith("list-failed:") && step.includes("timed out")), steps.join("\n"));
 });
 
-test("startup load: a stalled primary read rejects (so saves stay held) and names the stuck call", async () => {
+test("startup load: a stalled primary read with no mirror rejects (so saves stay held) and names the stuck call", async () => {
   hostStub([["session.json", savedSession]], ["readTextFile"]);
   const { loadSession } = await import("../mods/session-restore/storage.js");
   const steps = [];
   await assert.rejects(loadSession({ stepTimeoutMs: 80, onStep: (step) => steps.push(step) }), /read session\.json timed out/);
   assert.equal(steps[0], "start:read session.json");
+});
+
+test("startup load: a stalled primary read restores from the localStorage mirror instead of holding every save", async () => {
+  hostStub([["session.json", savedSession]], ["readTextFile"]);
+  const mirror = JSON.stringify({ version: 3, timestamp: 7, workspaces: [{ id: "m", identity_cwd: FOLDER, tabs: [] }] });
+  globalThis.localStorage = { getItem: () => mirror, setItem() {} };
+  try {
+    const { loadSession } = await import("../mods/session-restore/storage.js");
+    const session = await loadSession({ stepTimeoutMs: 80 });
+    assert.equal(session.timestamp, 7);
+  } finally {
+    delete globalThis.localStorage;
+  }
 });
 
 // The engineer's literal scenario: the host (core keeping terminals) already

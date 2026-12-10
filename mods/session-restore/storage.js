@@ -308,6 +308,7 @@ export async function loadSession(options = {}) {
   };
   const stalled = (err) => /timed out after/.test(String(err?.message || err));
 
+  let primaryStall = null;
   try {
     const raw = await timed("read session.json", stepMs, () => readTextFile(primaryPath));
     if (raw) {
@@ -315,9 +316,11 @@ export async function loadSession(options = {}) {
       if (isValidSession(parsed)) baseSession = parsed;
     }
   } catch (err) {
-    // An unreadable primary is retried by the caller; falling through to
-    // older copies would restore stale state and then overwrite the good file.
-    if (stalled(err)) throw err;
+    // A stalled primary is not "no session": older copies (legacy file,
+    // snapshots) would restore stale state and then overwrite the good file.
+    // The localStorage mirror is written before the file on every save, so it
+    // is as fresh as the file and is the only fallback allowed here.
+    if (stalled(err)) primaryStall = err;
   }
 
   // Fallback 1: LocalStorage
@@ -334,6 +337,8 @@ export async function loadSession(options = {}) {
       // Continue to legacy
     }
   }
+  // Nothing fresher than the stalled file is available: retry the load.
+  if (!baseSession && primaryStall) throw primaryStall;
 
   // Fallback 2: Legacy TUI session
   if (!baseSession) {

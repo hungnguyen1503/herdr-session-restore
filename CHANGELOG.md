@@ -16,8 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Startup load calls (primary read, snapshot listing and reads) each have their
   own deadline, and `session-restore:state` gains `loadStep`, which names the call
   in flight. A stalled snapshot scan degrades to the primary session. A stalled
-  primary `session.json` read is surfaced with its step named and retried while
-  saves stay held, so the last good session is never overwritten by unrestored state.
+  primary `session.json` read now falls back to the localStorage mirror (written
+  before the file on every save) so the restore still runs; with no mirror it is
+  retried while saves stay held, so the last good session is never overwritten.
 - Restoring into spaces that came back as bare shells relaunched only the first
   dead agent tab: the repeat-boot guard counted the tabs the restore itself had
   just created. It now counts the tabs present before the restore started.
