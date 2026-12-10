@@ -529,7 +529,10 @@ test("captureSession marks workers removed only when their prior terminal is exp
     [],
     { previousSession: before },
   );
-  assert.deepEqual(ambiguous.workers, [{ ...before.workers[0], restorable: false }]);
+  assert.equal(ambiguous.workers.length, 1);
+  assert.equal(ambiguous.workers[0].restorable, false);
+  assert.ok(Number.isFinite(ambiguous.workers[0].held_since), "an unverified record carries the time it was first held");
+  assert.deepEqual({ ...ambiguous.workers[0], restorable: undefined, held_since: undefined }, { ...before.workers[0], restorable: undefined, held_since: undefined });
   assert.equal(ambiguous.workers_complete, false, "a missing terminal is ambiguous, not removal evidence");
   assert.deepEqual(
     decideSessionSave({
