@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Workers did not come back after a reboot while the restore reported success.
+  Saved worker records the last save could not re-verify were marked
+  `restorable:false`, and restore skipped them for good. They are now relaunched
+  (the flag only means "unverified"), record a `held_since` time and are forgotten
+  after seven days. A live worker keeps its verified record when its transcript
+  can no longer be matched, as long as it is the same terminal incarnation.
+  Workers are relaunched parents first, so a chained worker hangs under its
+  relaunched parent; a worker whose chief session is not running is counted under
+  `workersOrphaned` instead of failing the restore. Antigravity children and
+  remote (`machine/tNN`) children with a resume handle in their own command line
+  are now captured and relaunched (`--conversation <id>`, `--on <machine>`).
 - Antigravity (`agy`) panes now resume their own conversation after a restart.
   Their conversation id is read from agy's prompt history (newest conversation
   in the pane's folder that no other pane holds) or from a `--conversation`/`--resume`
