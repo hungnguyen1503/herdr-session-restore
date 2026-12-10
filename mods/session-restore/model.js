@@ -2373,7 +2373,7 @@ export async function isRestoreNeeded(session, options = {}) {
       marker.appliedTimestamp >= session.timestamp
     ) {
       const savedWorkers = (session.workers || []).filter(
-        (worker) => worker?.parent_session && worker?.agent_session?.value,
+        (worker) => worker?.restorable !== false && worker?.parent_session && worker?.agent_session?.value,
       );
       if (savedWorkers.length > 0) {
         const readTerminals = typeof options.terminals === "function" ? options.terminals : null;

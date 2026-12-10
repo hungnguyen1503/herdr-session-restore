@@ -186,7 +186,7 @@ export async function listSnapshots(dir) {
             "-NoProfile",
             "-NoLogo",
             "-Command",
-            `& { [Console]::OutputEncoding=[Text.Encoding]::UTF8; $files = Get-ChildItem -LiteralPath $args[0] -Filter 'session-*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending; foreach ($f in $files) { [Console]::Out.Write($f.FullName + [char]10) } } ${quoted}`,
+            `& { [Console]::OutputEncoding=[Text.Encoding]::UTF8; $files = Get-ChildItem -LiteralPath $args[0] -Filter 'session-*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First ${SNAPSHOT_CANDIDATE_LIMIT}; foreach ($f in $files) { [Console]::Out.Write($f.FullName + [char]10) } } ${quoted}`,
           ],
           { timeout: LIST_EXEC_TIMEOUT_MS },
         );

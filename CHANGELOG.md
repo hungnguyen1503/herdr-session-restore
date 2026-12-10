@@ -28,7 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reporting failure on every boot. `session-restore:state` gains `spacesMatched`,
   `workersRestored` and `workersExpected` under `restored`.
 - The startup snapshot scan shares one time budget, lists only the primary
-  snapshot folder unless it is empty, and stops at the first stalled read.
+  snapshot folder unless it is empty, and stops at the first stalled read. The listing returns only the newest
+  candidates instead of streaming every path of a 3,000-file folder through the
+  host. The repeat-boot gate counts the same restorable workers as the restore.
   A failed load step reports the call it was waiting on.
 - Restoring into spaces that came back as bare shells relaunched only the first
   dead agent tab: the repeat-boot guard counted the tabs the restore itself had
