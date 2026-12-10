@@ -322,3 +322,70 @@ test("unverified workers are forgotten after the retention window, not before", 
   const legacyHeld = capture.workers.find((w) => w.agent_session.value === "C:/sessions/legacy.jsonl");
   assert.ok(Number.isFinite(legacyHeld.held_since), "a record without a hold time starts its clock now");
 });
+
+// Measured live 2026-12-10: 14 of 17 saved workers hung under chiefs that were
+// no longer running (closed tabs), so they were counted orphaned and never came back.
+test("workers whose chief is not running are relaunched under that chief's relaunched session, once", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chief-"));
+  const closedChief = path.join(dir, "closed-chief.jsonl").replaceAll("\\", "/");
+  fs.writeFileSync(
+    closedChief,
+    `${JSON.stringify({ type: "title", title: "t" })}\n${JSON.stringify({ type: "session", id: "x", cwd: FOLDER })}\n`,
+  );
+  try {
+    const first = savedWorker("C:/sessions/orphan-a.jsonl", closedChief);
+    const second = savedWorker("C:/sessions/orphan-b.jsonl", closedChief);
+    const host = liveHost();
+    const launch = host.options.hc;
+    host.options.hc = async (args) => {
+      await launch(args);
+      if (!args.includes("--parent")) host.terminals.at(-1).parent = undefined;
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    const result = await applySessionRestore(sessionOf([first, second]), host.options);
+    const launched = host.launches.map((args) => args.at(-1));
+    assert.deepEqual(launched, [closedChief, "C:/sessions/orphan-a.jsonl", "C:/sessions/orphan-b.jsonl"], "chief first, then its workers");
+    assert.ok(host.launches[0].includes("--no-parent"));
+    assert.equal(host.launches[0][host.launches[0].indexOf("--cwd") + 1], FOLDER, "chief resumes in the cwd its transcript names");
+    const chiefAddress = host.terminals.find((t) => t.argv?.at(-1) === closedChief).address;
+    for (const args of host.launches.slice(1)) assert.equal(args[args.indexOf("--parent") + 1], chiefAddress);
+    assert.equal(result.chiefsRestored, 1);
+    assert.equal(result.workersRestored, 2);
+    assert.equal(result.workersOrphaned, 0);
+    assert.equal(result.success, true);
+
+    const again = await applySessionRestore(sessionOf([first, second]), host.options);
+    assert.equal(host.launches.length, 3, "a re-run finds the live chief and workers and launches nothing");
+    assert.equal(again.workersRestored, 2);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a chief that cannot be relaunched leaves its workers orphaned; skipped workers are accounted", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "chief-"));
+  const closedChief = path.join(dir, "closed-chief.jsonl").replaceAll("\\", "/");
+  fs.writeFileSync(closedChief, `${JSON.stringify({ type: "session", id: "x", cwd: FOLDER })}\n`);
+  try {
+    const orphan = savedWorker("C:/sessions/orphan-a.jsonl", closedChief);
+    const host = liveHost();
+    host.options.hc = async (args) => {
+      host.launches.push(args);
+      return { code: 1, stderr: "boom" };
+    };
+    const result = await applySessionRestore(sessionOf([orphan]), host.options);
+    assert.equal(result.workersOrphaned, 1);
+    assert.equal(result.chiefsRestored, 0);
+    assert.equal(host.launches.length, 1, "only the chief launch was tried");
+
+    // A live sessionless OMP under the same parent may be the worker itself: skipped, and counted.
+    const heldWorker = savedWorker(WORKER, CHIEF);
+    const sameParent = liveHost([{ address: "bare", state: "live", parent: "chief-term", agent: "omp", argv: ["omp"] }]);
+    const skipped = await applySessionRestore(sessionOf([heldWorker]), sameParent.options);
+    assert.deepEqual(sameParent.launches, []);
+    assert.equal(skipped.workersSkipped, 1);
+    assert.equal(skipped.workersExpected, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

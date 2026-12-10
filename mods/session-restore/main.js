@@ -300,7 +300,7 @@ export class SessionRestore extends View {
           tabsRestored: typeof outcome.tabsRestored === "number" ? outcome.tabsRestored : 0,
           skipped: Boolean(outcome.skipped),
         };
-        for (const key of ["spacesMatched", "workersRestored", "workersExpected", "workersOrphaned"]) {
+        for (const key of ["spacesMatched", "workersRestored", "workersExpected", "workersOrphaned", "workersSkipped", "chiefsRestored"]) {
           if (typeof outcome[key] === "number") this.diag.restored[key] = outcome[key];
         }
       }

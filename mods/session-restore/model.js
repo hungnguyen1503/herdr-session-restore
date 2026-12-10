@@ -1136,6 +1136,20 @@ async function captureBackgroundWorkers(
       notify: worker.notify,
       ...(worker.created_ms !== undefined ? { created_ms: worker.created_ms } : {}),
       ...(worker.machine ? { machine: worker.machine } : {}),
+      ...(parent && Array.isArray(parent.argv) && parent.argv.length > 0
+        ? {
+            parent_record: {
+              agent: parent.agent,
+              agent_session: parent.agent_session,
+              argv: parent.argv,
+              cwd: parent.cwd,
+              labels: parent.labels,
+              die_with_parent: parent.die_with_parent,
+              notify: parent.notify,
+              ...(parent.machine ? { machine: parent.machine } : {}),
+            },
+          }
+        : {}),
       restorable: true,
     });
   }
@@ -2970,7 +2984,7 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
  */
 async function restoreBackgroundWorkers(session, options) {
   const workers = session?.workers;
-  const result = { restored: 0, orphaned: 0 };
+  const result = { restored: 0, orphaned: 0, skipped: 0, chiefsRestored: 0 };
   if (!Array.isArray(workers) || workers.length === 0 || typeof options.hc !== "function") {
     return result;
   }
@@ -3033,21 +3047,90 @@ async function restoreBackgroundWorkers(session, options) {
   };
   for (const worker of workers) visit(worker);
 
+  // Chief sessions nothing else brings back: launched once each, never again
+  // while a live terminal already runs the session (re-runs find it).
+  const chiefOutcome = new Map();
+  const chiefSpec = async (worker) => {
+    const parentPath = worker.parent_session;
+    const saved = worker.parent_record;
+    if (saved && Array.isArray(saved.argv) && saved.argv.length > 0) return { ...saved, terminal_address: worker.parent_address };
+    if (/\.jsonl$/i.test(parentPath)) {
+      try {
+        const { sessionRecord } = parseOmpSessionHeader(await readSessionHead(parentPath, 4096));
+        if (!sessionRecord) return null;
+        return {
+          argv: ["omp", "--restore", parentPath],
+          cwd: sessionRecord.cwd || worker.cwd,
+          die_with_parent: false,
+          notify: false,
+          machine: worker.machine,
+          terminal_address: worker.parent_address,
+        };
+      } catch {
+        return null;
+      }
+    }
+    const id = agyConversationId(parentPath);
+    if (!id) return null;
+    return {
+      argv: ["agy", "--conversation", id],
+      cwd: worker.cwd,
+      die_with_parent: false,
+      notify: false,
+      machine: worker.machine,
+      terminal_address: worker.parent_address,
+    };
+  };
+  const relaunchChief = async (key, worker) => {
+    if (chiefOutcome.has(key)) return chiefOutcome.get(key) === "launched";
+    chiefOutcome.set(key, "failed");
+    const spec = await chiefSpec(worker);
+    if (!spec) return false;
+    try {
+      const launched = await options.hc(workerLaunchArgs(spec, null));
+      if (launched?.code !== 0) {
+        console.warn("session-restore: chief launch failed", launched?.stderr || launched?.code);
+        return false;
+      }
+    } catch (error) {
+      console.warn("session-restore: chief launch failed", error);
+      return false;
+    }
+    chiefOutcome.set(key, "launched");
+    result.chiefsRestored++;
+    arriving.add(key);
+    parentLookups.delete(key);
+    return true;
+  };
+
   for (const worker of ordered) {
     const parentPath = worker?.parent_session;
     const workerPath = worker?.agent_session?.value;
     const argv = Array.isArray(worker?.argv) ? worker.argv : [];
-    if (!workerPath || argv.length === 0) continue;
+    if (!workerPath || argv.length === 0) {
+      result.skipped++;
+      continue;
+    }
     if (worker?.parent_address && !parentPath) {
       result.orphaned++;
       continue;
     }
     let parent = null;
     if (parentPath) {
-      const found = await waitForSession(sessionKey(parentPath));
-      if (found.ambiguous) continue;
+      const parentKey = sessionKey(parentPath);
+      let found = await waitForSession(parentKey);
+      if (found.ambiguous) {
+        result.skipped++;
+        continue;
+      }
+      // The chief is not running and is not coming back by itself: relaunch
+      // its saved session first, so the worker has a parent to hang under.
+      if (!found.terminal?.address && !arriving.has(parentKey)) {
+        if (await relaunchChief(parentKey, worker)) found = await waitForSession(parentKey);
+      }
       if (!found.terminal?.address) {
-        if (!arriving.has(sessionKey(parentPath))) result.orphaned++;
+        if (chiefOutcome.get(parentKey) === "launched") result.skipped++;
+        else if (!arriving.has(parentKey)) result.orphaned++;
         continue;
       }
       parent = found.terminal;
@@ -3060,13 +3143,17 @@ async function restoreBackgroundWorkers(session, options) {
     const matches = liveTerminals.filter(
       (terminal) => isLive(terminal) && terminalSessionKey(terminal) === workerKey,
     );
-    if (matches.length > 1) continue;
+    if (matches.length > 1) {
+      result.skipped++;
+      continue;
+    }
     const sameSession = matches[0];
     if (sameSession) {
       if (underParent(sameSession)) {
         result.restored++;
       } else {
         console.warn("session-restore: worker session is already live under another parent", workerPath);
+        result.skipped++;
       }
       continue;
     }
@@ -3075,7 +3162,10 @@ async function restoreBackgroundWorkers(session, options) {
       underParent(terminal) &&
       detectAgent(null, terminal, null) === "omp" &&
       !terminalSessionKey(terminal)
-    )) continue;
+    )) {
+      result.skipped++;
+      continue;
+    }
 
     const args = workerLaunchArgs(worker, parent ? parent.address : null);
     try {
@@ -3491,6 +3581,8 @@ export async function applySessionRestore(session, options = {}) {
     });
     const workersRestored = workerResult.restored;
     const workersOrphaned = workerResult.orphaned;
+    const workersSkipped = workerResult.skipped;
+    const chiefsRestored = workerResult.chiefsRestored;
     try {
       await relabelRestoredPanes(session, { ...options, terminals: getTerminals });
     } catch (err) {
@@ -3501,7 +3593,7 @@ export async function applySessionRestore(session, options = {}) {
     ).length;
     // Spaces that were already live count as handled: spacesRestored only
     // counts spaces this run created, so 0 does not mean nothing was applied.
-    const tally = { spacesMatched, workersRestored, workersExpected: expectedWorkers, workersOrphaned };
+    const tally = { spacesMatched, workersRestored, workersExpected: expectedWorkers, workersOrphaned, workersSkipped, chiefsRestored };
     if (workersRestored + workersOrphaned < expectedWorkers) {
       return { success: false, spacesRestored, tabsRestored, ...tally };
     }
