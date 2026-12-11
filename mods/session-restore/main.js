@@ -66,6 +66,9 @@ export class SessionRestore extends View {
     // Background OMP workers already switched to core keep (see recordSessionState).
     this.workerKeep = { armed: new Set(), failures: new Map() };
     this.terminalDetails = new Map();
+    // Addresses of terminals this run has seen live: one that later vanishes
+    // while the host keeps running was closed, not lost to a reboot.
+    this.seenLiveTerminals = new Set();
     // Diagnostic record mirrored to the shared key session-restore:state so
     // the last startup decision is readable from outside the app.
     this.diag = {
@@ -384,6 +387,7 @@ export class SessionRestore extends View {
           homeDir: ompHomeDir,
           previousSession: this.savedSession,
           carryAgents: isFinalShutdown,
+          seenLive: this.seenLiveTerminals,
         },
       );
 

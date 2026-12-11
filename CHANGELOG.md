@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Restore brought back far more workers than were running at shutdown (23
+  workers and six stale chiefs from days-old sessions after a reboot). A worker
+  closed while the app ran vanished from the host and was held for relaunch
+  like one lost to a reboot, then relaunched at every start. The mod now
+  remembers which terminals it saw live in this run: one that disappears while
+  the host keeps listing others was closed and its record is dropped. Only
+  records missing at a run's first capture (a reboot) or at a shutdown capture
+  are held. A record is also dropped when its terminal switched to another
+  session (agy conversations produced five records for one address), when its
+  session runs in a pane, or when it was held past retention; records still
+  held for one address collapse to the latest. A snapshot no longer merges
+  workers into a save that carries its own worker list, restore launches one
+  worker per terminal and session even if an older file holds duplicates, and
+  snapshot files are pruned to the newest 200 per folder (3,500 files made the
+  startup scan take 10 s).
+
 - Workers whose chief was no longer running (closed tab) were only counted as
   orphaned. Restore now relaunches the saved chief session first (its saved
   launch record, else `omp --restore <transcript>` in the transcript's cwd, or

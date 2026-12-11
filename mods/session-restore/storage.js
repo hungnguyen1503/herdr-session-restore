@@ -98,6 +98,10 @@ const LOCAL_STORAGE_KEY = "herdr_session_backup";
 const FILE_STEP_TIMEOUT_MS = 10000;
 const LIST_EXEC_TIMEOUT_MS = 8000;
 const SNAPSHOT_CANDIDATE_LIMIT = 20;
+// Snapshots kept per folder (about eight hours at one every 2.5 minutes).
+const SNAPSHOT_KEEP = 200;
+// A prune runs on the first snapshot of a run and every this many after it.
+const SNAPSHOT_PRUNE_EVERY = 40;
 
 /**
  * Normalizes Windows file paths with forward slashes for portability.
@@ -218,6 +222,43 @@ export async function listSnapshots(dir) {
 
   return [];
 }
+/**
+ * Deletes all but the newest `keep` snapshot files of a directory. Snapshots
+ * only repair the newest save, so older ones are dead weight that also slows
+ * the startup directory scan.
+ *
+ * @param {string} dir
+ * @param {number} [keep]
+ * @returns {Promise<void>}
+ */
+export async function pruneSnapshots(dir, keep = SNAPSHOT_KEEP) {
+  if (!dir || typeof exec !== "function") return;
+  const isWin =
+    typeof window === "function"
+      ? window()?.platform === "windows"
+      : (typeof process !== "undefined" && process?.platform === "win32");
+  if (isWin) {
+    await exec(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NoLogo",
+        "-Command",
+        `& { Get-ChildItem -LiteralPath $args[0] -Filter 'session-*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -Skip ${Number(keep)} | Remove-Item -Force -ErrorAction SilentlyContinue } ${psQuote(dir)}`,
+      ],
+      { timeout: LIST_EXEC_TIMEOUT_MS },
+    );
+  } else {
+    await exec(
+      "sh",
+      ["-c", 'ls -1t "$1"/session-*.json 2>/dev/null | tail -n +"$2" | xargs -r rm -f', "sh", dir, String(Number(keep) + 1)],
+      { timeout: LIST_EXEC_TIMEOUT_MS },
+    );
+  }
+}
+
+let snapshotWrites = 0;
+
 
 
 /**
@@ -479,6 +520,16 @@ export async function saveSession(sessionData, writeSnapshot = false) {
         });
       } catch {
         // Snapshot target failures are non-fatal
+      }
+    }
+  }
+
+  if (writeSnapshot && snapshotWrites++ % SNAPSHOT_PRUNE_EVERY === 0) {
+    for (const dir of [getSnapshotsDir(), getLegacySnapshotsDir()].filter(Boolean)) {
+      try {
+        await withTimeout(pruneSnapshots(dir), LIST_EXEC_TIMEOUT_MS + 2000, `prune ${dir}`);
+      } catch {
+        // Pruning is housekeeping; the next run retries it.
       }
     }
   }

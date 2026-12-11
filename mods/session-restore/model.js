@@ -1154,16 +1154,42 @@ async function captureBackgroundWorkers(
     });
   }
 
-  // A missing prior terminal is ambiguous; only an explicit non-live record
-  // proves removal. Legacy workers without terminal identity remain held.
+  // A prior record is settled when something certain accounts for it: its
+  // terminal exited, was closed while this run watched it live, was replaced by
+  // another session at the same address, or its session now runs in a pane.
+  // Only an address that vanished with none of those (a reboot takes every
+  // terminal at once) stays unresolved and is held for relaunch. Holding a
+  // closed worker as well would bring it back at the next start.
+  const isLive = (terminal) => !terminal.state || terminal.state === "live";
+  const seenLive = options.seenLive instanceof Set ? options.seenLive : null;
+  const listingHealthy = terminals.some((terminal) => terminal?.address && isLive(terminal));
+  // A shutdown capture runs while terminals are being torn down: absence then
+  // proves nothing.
+  const watching = Boolean(seenLive) && listingHealthy && !options.carryAgents;
+  const paneSessionKeys = new Set();
+  for (const record of paneSessions.values()) {
+    const value = record?.agent_session?.value;
+    if (typeof value === "string" && value) paneSessionKeys.add(normalizePath(value).toLowerCase());
+  }
   const candidateAddresses = new Set(candidates.map((worker) => worker.terminal_address));
+  const isSettled = (previous) => {
+    const value = previous?.agent_session?.value;
+    if (typeof value === "string" && value && paneSessionKeys.has(normalizePath(value).toLowerCase())) return true;
+    const address = previous?.terminal_address;
+    if (!address) return false;
+    const terminal = terminalMap.get(address);
+    if (!terminal) return watching && seenLive.has(address);
+    if (!isLive(terminal)) return true;
+    return candidateAddresses.has(address);
+  };
   for (const previous of options.previousSession?.workers || []) {
     if (!previous?.terminal_address) {
       complete = false;
       continue;
     }
+    if (isSettled(previous)) continue;
     const terminal = terminalMap.get(previous.terminal_address);
-    if (!terminal || ((!terminal.state || terminal.state === "live") && !candidateAddresses.has(previous.terminal_address))) {
+    if (!terminal || (isLive(terminal) && !candidateAddresses.has(previous.terminal_address))) {
       complete = false;
     }
   }
@@ -1207,26 +1233,58 @@ async function captureBackgroundWorkers(
   const capturedWorkerSessions = new Set(
     workers.map((worker) => normalizePath(worker.agent_session?.value || "").toLowerCase()).filter(Boolean),
   );
+  // Sessions of prior records dropped for certain, so the save guard does not
+  // read their absence as a lost worker.
+  const closed = [];
+  const settle = (previous) => {
+    const value = previous?.agent_session?.value;
+    if (typeof value === "string" && value) closed.push(value);
+  };
   const heldAt = Date.now();
+  const heldByAddress = new Map();
   for (const previous of options.previousSession?.workers || []) {
     const value = previous?.agent_session?.value;
     const key = typeof value === "string" && value ? normalizePath(value).toLowerCase() : null;
     if (key && capturedWorkerSessions.has(key)) continue;
-    const terminal = previous?.terminal_address
-      ? terminalMap.get(previous.terminal_address)
-      : null;
-    if (terminal?.state && terminal.state !== "live") continue;
+    if (isSettled(previous)) {
+      settle(previous);
+      continue;
+    }
     // A held record is the only trace of a worker the host no longer lists
     // (it died with a reboot): restore relaunches it. It is forgotten once it
     // has stayed unverified for HELD_WORKER_MAX_AGE_MS, so workers that ended
     // long ago are not resurrected on every start.
     const heldSince = Number.isFinite(previous.held_since) ? previous.held_since : heldAt;
-    if (heldAt - heldSince > HELD_WORKER_MAX_AGE_MS) continue;
+    if (heldAt - heldSince > HELD_WORKER_MAX_AGE_MS) {
+      settle(previous);
+      continue;
+    }
     complete = false;
-    workers.push({ ...previous, restorable: false, held_since: heldSince });
+    const record = { ...previous, restorable: false, held_since: heldSince };
+    // One terminal runs one session at a time: of several records held for the
+    // same address (an agy conversation switched while it ran), the most
+    // recently held one is the session that was live last.
+    const address = previous.terminal_address;
+    const earlier = address ? heldByAddress.get(address) : null;
+    if (earlier) {
+      if (heldSince < earlier.held_since) {
+        settle(previous);
+        continue;
+      }
+      settle(earlier);
+      workers[workers.indexOf(earlier)] = record;
+    } else {
+      workers.push(record);
+    }
+    if (address) heldByAddress.set(address, record);
     if (key) capturedWorkerSessions.add(key);
   }
-  return { workers, complete };
+  if (seenLive && listingHealthy && !options.carryAgents) {
+    for (const terminal of terminals) {
+      if (terminal?.address && isLive(terminal)) seenLive.add(terminal.address);
+    }
+  }
+  return { workers, complete, closed };
 }
 
 const RESTORE_LABEL_SKIP = /^(herdr\.|session-restore\.)|^where$/;
@@ -1709,6 +1767,7 @@ export async function captureSession(
     workspaces: dedupedWorkspaces,
     workers: workerCapture.workers,
     workers_complete: workerCapture.complete,
+    workers_closed: workerCapture.closed,
     active: activeIndex,
     selected: activeIndex,
     sidebar_width: null,
@@ -1813,9 +1872,13 @@ export function decideSessionSave({
 }) {
   if (restoring) return { save: false, reason: "restore-pending" };
   if (!lastGood) return { save: true, reason: "settled" };
+  // Closed or replaced workers are accounted for; only a vanished one with no
+  // such evidence counts as a loss.
   const currentWorkerSessions = new Set(
-    (Array.isArray(capture?.workers) ? capture.workers : [])
-      .map((worker) => worker?.agent_session?.value)
+    [
+      ...(Array.isArray(capture?.workers) ? capture.workers.map((worker) => worker?.agent_session?.value) : []),
+      ...(Array.isArray(capture?.workers_closed) ? capture.workers_closed : []),
+    ]
       .filter((value) => typeof value === "string" && value)
       .map((value) => normalizePath(value).toLowerCase()),
   );
@@ -2139,7 +2202,11 @@ export function reconcileSessionWithSnapshot(session, snapshot) {
   }
 
   const result = JSON.parse(JSON.stringify(session));
-  if (Array.isArray(snapshot.workers) && result.workers_complete !== true) {
+  // The mod's own saves always say whether their worker list is complete and
+  // are the newest word on which workers exist: a snapshot only seeds a file
+  // that carries no worker ledger (rewritten by the app), or an older snapshot
+  // would bring back workers closed since.
+  if (Array.isArray(snapshot.workers) && typeof result.workers_complete !== "boolean") {
     const workers = Array.isArray(result.workers) ? result.workers : [];
     const workerIdentity = (worker) => {
       const value = worker?.agent_session?.value;
@@ -2503,7 +2570,7 @@ export async function isRestoreNeeded(session, options = {}) {
       typeof marker.appliedTimestamp === "number" &&
       marker.appliedTimestamp >= session.timestamp
     ) {
-      const savedWorkers = (session.workers || []).filter(
+      const savedWorkers = uniqueWorkerRecords(session.workers).filter(
         (worker) => worker?.parent_session && worker?.agent_session?.value,
       );
       if (savedWorkers.length > 0) {
@@ -2974,6 +3041,51 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
 }
 
 /**
+ * One record per worker: a terminal runs one session at a time and a session
+ * runs in one terminal, so saved files that carry several records for the same
+ * address or the same session (an agy conversation switched while it ran, a
+ * record held again after a relaunch) must not launch each of them. A verified
+ * record beats a held one, then the most recently held, then the later one.
+ *
+ * @param {any[]|null|undefined} workers
+ * @returns {any[]}
+ */
+export function uniqueWorkerRecords(workers) {
+  if (!Array.isArray(workers)) return [];
+  const rank = (worker, index) => [
+    worker?.restorable === false ? 0 : 1,
+    Number.isFinite(worker?.held_since) ? worker.held_since : 0,
+    index,
+  ];
+  const better = (a, b) => {
+    const left = rank(a.worker, a.index);
+    const right = rank(b.worker, b.index);
+    for (let i = 0; i < left.length; i++) {
+      if (left[i] !== right[i]) return left[i] > right[i];
+    }
+    return false;
+  };
+  let entries = workers.map((worker, index) => ({ worker, index }));
+  for (const identity of [
+    (worker) => (worker?.terminal_address ? `terminal:${worker.terminal_address}` : ""),
+    (worker) => (worker?.agent_session?.value ? `session:${sessionKey(worker.agent_session.value)}` : ""),
+  ]) {
+    const best = new Map();
+    for (const entry of entries) {
+      const key = identity(entry.worker);
+      if (!key) continue;
+      const current = best.get(key);
+      if (!current || better(entry, current)) best.set(key, entry);
+    }
+    entries = entries.filter((entry) => {
+      const key = identity(entry.worker);
+      return !key || best.get(key) === entry;
+    });
+  }
+  return entries.map((entry) => entry.worker);
+}
+
+/**
  * Launch record for a saved worker's chief when no terminal runs it: the saved
  * record, else the transcript's own cwd (OMP) or conversation id (agy). Null
  * when the chief can never be relaunched (transcript missing, unreadable).
@@ -3022,7 +3134,7 @@ async function chiefLaunchSpec(worker) {
  * @returns {Promise<{ restored: number, orphaned: number }>}
  */
 async function restoreBackgroundWorkers(session, options) {
-  const workers = session?.workers;
+  const workers = uniqueWorkerRecords(session?.workers);
   const result = { restored: 0, orphaned: 0, skipped: 0, chiefsRestored: 0 };
   if (!Array.isArray(workers) || workers.length === 0 || typeof options.hc !== "function") {
     return result;
@@ -3601,7 +3713,7 @@ export async function applySessionRestore(session, options = {}) {
     } catch (err) {
       console.warn("session-restore: relabelling restored panes failed", err);
     }
-    const expectedWorkers = (session.workers || []).filter(
+    const expectedWorkers = uniqueWorkerRecords(session.workers).filter(
       (worker) => worker?.agent_session?.value,
     ).length;
     // Spaces that were already live count as handled: spacesRestored only
