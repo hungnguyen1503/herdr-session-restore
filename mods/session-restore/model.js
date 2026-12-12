@@ -1474,11 +1474,28 @@ export async function discoverWorkerSession(terminal, options = {}) {
  * @param {Set<string>} paneTerminalIds extended with carried terminals
  * @param {Map<string, object>} paneSessions extended with carried pane records
  */
-function carryLivePanes(workspaces, previous, terminalMap, paneTerminalIds, paneSessions) {
+function carryLivePanes(workspaces, previous, terminalMap, paneTerminalIds, paneSessions, { carryAgents = false } = {}) {
   const isLive = (address) => {
     const terminal = terminalMap.get(address);
     return Boolean(terminal) && (!terminal.state || terminal.state === "live");
   };
+  // A carried pane is one the host dropped while its terminal lives on. A
+  // terminal that now runs only a shell, with no session of its own, is not
+  // the agent that pane recorded: outside a final shutdown (where agents are
+  // gone by design) it is a leftover shell, and its tab must not come back.
+  const runsOwnSession = (rec) => {
+    const terminal = terminalMap.get(rec.terminal);
+    if (!carryAgents && rec?.agent_session?.value && isIdleShell(terminal?.foreground?.name) && !terminalSessionKey(terminal)) {
+      return false;
+    }
+    return true;
+  };
+  // A session already shown by a captured pane (or by an earlier carried tab)
+  // is the same conversation: a second tab for it is a stale duplicate.
+  const claimedSessions = new Set();
+  for (const rec of paneSessions.values()) {
+    if (rec?.agent_session?.value) claimedSessions.add(sessionKey(rec.agent_session.value));
+  }
   const clone = (value) => JSON.parse(JSON.stringify(value));
   for (const prevWs of previous?.workspaces || []) {
     if (!prevWs?.id) continue;
@@ -1489,7 +1506,12 @@ function carryLivePanes(workspaces, previous, terminalMap, paneTerminalIds, pane
       if (!prevTab?.id || ws?.tabs.some((tab) => tab.id === prevTab.id)) continue;
       const entries = Object.entries(prevTab.panes || {});
       const kept = entries.filter(
-        ([, rec]) => rec?.terminal && !paneTerminalIds.has(rec.terminal) && isLive(rec.terminal),
+        ([, rec]) =>
+          rec?.terminal &&
+          !paneTerminalIds.has(rec.terminal) &&
+          isLive(rec.terminal) &&
+          runsOwnSession(rec) &&
+          !(rec.agent_session?.value && claimedSessions.has(sessionKey(rec.agent_session.value))),
       );
       if (kept.length === 0) continue;
       let tab;
@@ -1513,6 +1535,7 @@ function carryLivePanes(workspaces, previous, terminalMap, paneTerminalIds, pane
       for (const rec of Object.values(tab.panes)) {
         paneTerminalIds.add(rec.terminal);
         paneSessions.set(rec.terminal, rec);
+        if (rec.agent_session?.value) claimedSessions.add(sessionKey(rec.agent_session.value));
       }
     }
   }
@@ -1741,7 +1764,9 @@ export async function captureSession(
       active_tab: activeTabIndex,
     });
   }
-  carryLivePanes(workspaces, options.previousSession, terminalMap, paneTerminalIds, paneSessions);
+  carryLivePanes(workspaces, options.previousSession, terminalMap, paneTerminalIds, paneSessions, {
+    carryAgents: Boolean(options.carryAgents),
+  });
   const workerCapture = await captureBackgroundWorkers(
     terminals,
     terminalMap,
@@ -2849,6 +2874,7 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
       named.find((lt) => (s.agent ? lt.agent === s.agent : !lt.agent)) || named[0];
     usedSaved.add(s.idx);
     usedLive.add(hit.idx);
+    s.liveIdx = hit.idx;
     if (s.agent && !hit.agent && hit.isShell) s.needsRelaunch = hit;
   }
 
@@ -2912,6 +2938,7 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
     if (hit) {
       usedSaved.add(s.idx);
       usedLive.add(hit.idx);
+      s.liveIdx = hit.idx;
       if (s.agent && !hit.agent && hit.isShell) s.needsRelaunch = hit;
     }
   }
@@ -3037,7 +3064,11 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
     }
   }
 
-  return { created, closedIdle };
+  // Where the saved active tab now sits in the live tab list; null when it was
+  // relaunched or created, so the caller cannot know its index.
+  const activeSaved = Number.isInteger(ws.active_tab) ? saved[ws.active_tab] : null;
+  const activeLiveIndex = Number.isInteger(activeSaved?.liveIdx) ? activeSaved.liveIdx : null;
+  return { created, closedIdle, activeLiveIndex };
 }
 
 /**
@@ -3463,7 +3494,10 @@ export async function applySessionRestore(session, options = {}) {
 
     let dummySpaceToClose = null;
     const knownSpaceIds = new Set((currentSpaces || []).map((s) => s.id));
-    const restoredSpaceIds = [];
+    // Each restored space keeps the saved workspace it came from and the live
+    // index of the tab to select (null: leave focus alone, undefined: the saved
+    // active index, valid because such a space was created in saved order).
+    const restoredSpaces = [];
 
     for (let wIdx = 0; wIdx < candidateWorkspaces.length; wIdx++) {
       const ws = candidateWorkspaces[wIdx];
@@ -3478,13 +3512,15 @@ export async function applySessionRestore(session, options = {}) {
         );
         if (existingSpace) {
           spacesMatched++;
-          restoredSpaceIds.push(existingSpace.id);
+          let activeTab = null;
           try {
             const rec = reconcileTabsIntoSpace(ws, existingSpace, liveContext, runCmd);
             tabsRestored += rec.created;
+            activeTab = rec.activeLiveIndex;
           } catch (err) {
             console.warn("session-restore: tab reconciliation in matched space failed", err);
           }
+          restoredSpaces.push({ id: existingSpace.id, source: wIdx, activeTab });
         }
         if (wIdx === 0) {
           canReuseFirst = false;
@@ -3510,7 +3546,6 @@ export async function applySessionRestore(session, options = {}) {
       if (wIdx === 0 && canReuseFirst && (!primaryArgv || primaryArgv.length === 0)) {
         // Pristine initial space with idle default shell can be reused directly
         spaceTargetId = currentSpaces[0].id;
-        restoredSpaceIds.push(spaceTargetId);
         if (ws.custom_name) {
           try {
             runCmd("space.rename", { id: spaceTargetId, name: ws.custom_name });
@@ -3531,6 +3566,7 @@ export async function applySessionRestore(session, options = {}) {
         spacesRestored++;
         tabsRestored++;
         if (wsKey) liveSpaceKeys.add(wsKey);
+        restoredSpaces.push({ id: currentSpaces[0].id, source: wIdx });
 
         // Restore any extra split panes in tab 0
         for (let pIdx = 1; pIdx < firstTabPaneKeys.length; pIdx++) {
@@ -3584,7 +3620,7 @@ export async function applySessionRestore(session, options = {}) {
         if (newlyCreatedSpace) {
           spaceTargetId = newlyCreatedSpace.id;
           knownSpaceIds.add(newlyCreatedSpace.id);
-          restoredSpaceIds.push(spaceTargetId);
+          restoredSpaces.push({ id: spaceTargetId, source: wIdx });
         }
 
         if (wIdx === 0 && canReuseFirst && !dummySpaceToClose) {
@@ -3673,25 +3709,18 @@ export async function applySessionRestore(session, options = {}) {
     }
 
     // Restore active workspace and active tab selection
-    if (restoredSpaceIds.length > 0) {
-      const targetSpaceIdx = Math.min(
-        Math.max(0, session.active || 0),
-        restoredSpaceIds.length - 1,
-      );
-      const targetSpaceId = restoredSpaceIds[targetSpaceIdx];
-      if (targetSpaceId) {
+    if (restoredSpaces.length > 0) {
+      const savedActive = Math.min(Math.max(0, session.active || 0), candidateWorkspaces.length - 1);
+      const target = restoredSpaces.find((entry) => entry.source === savedActive) || restoredSpaces[0];
+      if (target.id) {
         try {
-          runCmd("space.select", { id: targetSpaceId });
-        } catch {}
-      } else {
-        try {
-          runCmd("space.select", { index: targetSpaceIdx });
+          runCmd("space.select", { id: target.id });
         } catch {}
       }
 
-      const activeWs = candidateWorkspaces[targetSpaceIdx];
-      if (activeWs && Array.isArray(activeWs.tabs) && activeWs.tabs.length > 0) {
-        const targetTabIdx = Math.min(
+      const activeWs = candidateWorkspaces[target.source];
+      if (target.activeTab !== null && activeWs && Array.isArray(activeWs.tabs) && activeWs.tabs.length > 0) {
+        const targetTabIdx = target.activeTab ?? Math.min(
           Math.max(0, activeWs.active_tab || 0),
           activeWs.tabs.length - 1,
         );
