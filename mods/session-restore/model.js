@@ -2479,6 +2479,10 @@ export async function setRestoreMarker(sessionTimestamp, options = {}) {
   } else if (typeof previousAppliedWorkers === "number") {
     marker.appliedWorkers = previousAppliedWorkers;
   }
+  // Workers still waiting for their parent; retried by later starts without a tab pass.
+  if (Array.isArray(options.pendingWorkers)) {
+    marker.pendingWorkers = options.pendingWorkers;
+  }
 
   inMemoryRestoreMarker = marker;
 
@@ -2590,11 +2594,10 @@ export async function isRestoreNeeded(session, options = {}) {
   }
   if (typeof session.timestamp === "number") {
     const marker = await getRestoreMarker(options);
-    if (
-      marker &&
-      typeof marker.appliedTimestamp === "number" &&
-      marker.appliedTimestamp >= session.timestamp
-    ) {
+    // Every save after an applied restore carries a later timestamp for the
+    // same host, so the clock says nothing here: the live checks below decide
+    // whether a restore is needed again.
+    if (marker && typeof marker.appliedTimestamp === "number") {
       const savedWorkers = uniqueWorkerRecords(session.workers).filter(
         (worker) => worker?.parent_session && worker?.agent_session?.value,
       );
@@ -2613,17 +2616,30 @@ export async function isRestoreNeeded(session, options = {}) {
           const activeTerminals = liveTerminals.filter(
             (terminal) => !terminal.state || terminal.state === "live",
           );
+          const verdicts = savedTabVerdicts(session, options);
+          const pendingKeys = new Set(
+            (Array.isArray(marker.pendingWorkers) ? marker.pendingWorkers : []).map((w) =>
+              sessionKey(w?.agent_session?.value),
+            ),
+          );
           for (const worker of savedWorkers) {
             const parentKey = sessionKey(worker.parent_session);
             const workerKey = sessionKey(worker.agent_session.value);
             const parents = activeTerminals.filter((terminal) => terminalSessionKey(terminal) === parentKey);
-            // A parent that is not running is relaunched by the restore, so
-            // the gate stays open; one that can never be relaunched cannot
-            // adopt its worker (the restore counts it orphaned) and does not.
+            // A parent that is not running: a saved tab that needs the restore
+            // again reopens the gate; a held, closed, or unidentified-but-running
+            // tab does not. A chief in no saved tab is relaunched by the restore,
+            // so the gate stays open for it.
             if (parents.length === 0) {
+              const verdict = verdicts.get(parentKey);
+              if (verdict === "relaunch") return true;
+              if (verdict === "hold") continue;
               if (await chiefLaunchSpec(worker)) return true;
               continue;
             }
+            // A worker deferred earlier is retried by the pending pass, which
+            // creates no tab: its absence is not a reason for the tab pass.
+            if (pendingKeys.has(workerKey)) continue;
             const workers = activeTerminals.filter((terminal) => terminalSessionKey(terminal) === workerKey);
             if (
               parents.length !== 1 || workers.length !== 1 ||
@@ -2798,15 +2814,18 @@ function isPristineIdleTab(tab, panesList, termList, agentList) {
  *      back to agent+folder and never re-creates a running tab;
  *   3. otherwise the saved tab is created.
  *
- * @returns {{ created: number, closedIdle: boolean }}
+ * Pure: runs no host command. Returns the pairing that reconcileTabsIntoSpace
+ * acts on (saved[i].liveIdx when matched; needsRelaunch for a bare-shell match).
+ * The repeat-boot gate reads the same pairing, so both always agree.
+ *
+ * @returns {{ saved: object[], live: object[], usedSaved: Set<number>, usedLive: Set<number>, replaceTarget: object|null, liveTabCountAtStart: number, firstPaneOf: Function, panesList: any[], termList: any[], agentList: any[] }}
  */
-function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
+export function matchSavedTabs(ws, space, liveContext) {
   const tabs = Array.isArray(ws.tabs) ? ws.tabs : [];
   const liveTabs = Array.isArray(space.tabs) ? space.tabs : [];
   // Counted before any tab is created: a live host list grows as relaunches
   // land, and the repeat-boot guard must only see what earlier boots left.
   const liveTabCountAtStart = liveTabs.length;
-  if (tabs.length === 0) return { created: 0, closedIdle: false };
 
   const panesList = Array.isArray(liveContext.panes) ? liveContext.panes : [];
   const termList = Array.isArray(liveContext.terminals) ? liveContext.terminals : [];
@@ -2943,6 +2962,25 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
     }
   }
 
+  return { saved, live, usedSaved, usedLive, replaceTarget, liveTabCountAtStart, firstPaneOf, panesList, termList, agentList };
+}
+
+/**
+ * Creates the saved tabs that no live tab holds (pairing: matchSavedTabs). A
+ * saved tab whose session is already in place is never created a second time.
+ *
+ * @param {Set<string>} restoredIdentities session identities already in place; extended here
+ * @returns {{ created: number, closedIdle: boolean, activeLiveIndex: number|null }}
+ */
+function reconcileTabsIntoSpace(ws, space, liveContext, runCmd, restoredIdentities = new Set()) {
+  const tabs = Array.isArray(ws.tabs) ? ws.tabs : [];
+  if (tabs.length === 0) return { created: 0, closedIdle: false, activeLiveIndex: null };
+  const matched = matchSavedTabs(ws, space, liveContext);
+  const { saved, live, usedSaved, liveTabCountAtStart, firstPaneOf, panesList, termList, agentList } = matched;
+  let { replaceTarget } = matched;
+  for (const lt of live) if (lt.session) restoredIdentities.add(lt.session);
+  for (const s of saved) if (usedSaved.has(s.idx) && s.session) restoredIdentities.add(s.session);
+
   let created = 0;
   let closedIdle = false;
 
@@ -3014,6 +3052,8 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
   for (const s of saved) {
     if (usedSaved.has(s.idx)) continue;
     if (created >= tabs.length) break; // cap: never exceed the saved tab count
+    // Already in place (a live tab or an earlier tab of this restore): a second tab would be a duplicate conversation.
+    if (s.session && restoredIdentities.has(s.session)) continue;
     const primary = firstPaneOf(s.tab);
     const tabFolder = primary?.cwd || ws.identity_cwd || undefined;
     const tabTitle =
@@ -3029,6 +3069,7 @@ function reconcileTabsIntoSpace(ws, space, liveContext, runCmd) {
         space: space.id,
       });
       created++;
+      if (s.session) restoredIdentities.add(s.session);
     } catch (err) {
       console.warn("session-restore: tab.new during matched-space reconcile failed", err);
       continue;
@@ -3166,12 +3207,16 @@ async function chiefLaunchSpec(worker) {
  */
 async function restoreBackgroundWorkers(session, options) {
   const workers = uniqueWorkerRecords(session?.workers);
-  const result = { restored: 0, orphaned: 0, skipped: 0, chiefsRestored: 0 };
+  const result = { restored: 0, orphaned: 0, skipped: 0, chiefsRestored: 0, deferred: [] };
   if (!Array.isArray(workers) || workers.length === 0 || typeof options.hc !== "function") {
     return result;
   }
   const getTerminals = typeof options.terminals === "function" ? options.terminals : () => [];
   const waitMs = Number.isFinite(options.workerWaitMs) ? options.workerWaitMs : 10000;
+  // A pending retry launches no chief: every parent it cannot find is deferred.
+  const deferUnresolved = options.deferUnresolved === true;
+  // A deferred worker waits in the marker; its record keeps the first time it was deferred.
+  const defer = (worker) => result.deferred.push({ ...worker, deferred_since: worker.deferred_since ?? Date.now() });
   const isLive = (terminal) => !terminal.state || terminal.state === "live";
   const currentTerminals = () => {
     try {
@@ -3279,14 +3324,17 @@ async function restoreBackgroundWorkers(session, options) {
       }
       // The chief is not running and is not coming back by itself: relaunch
       // its saved session first, so the worker has a parent to hang under.
-      if (!found.terminal?.address && !arriving.has(parentKey)) {
+      if (!found.terminal?.address && !arriving.has(parentKey) && !deferUnresolved) {
         if (await relaunchChief(parentKey, worker)) found = await waitForSession(parentKey);
       }
       if (!found.terminal?.address) {
         // Only a chief that can never be relaunched makes its workers orphans.
-        // A failed launch or a chief that has not appeared yet stays unaccounted,
-        // so the restore marker is not written and the next start retries.
+        // A parent this restore brings back (or a pending retry) still absent
+        // after the wait is deferred: its worker waits in the marker, and no
+        // tab is replayed for it. A failed relaunch stays unaccounted, so the
+        // marker is not written and the next start retries that chief.
         if (chiefOutcome.get(parentKey) === "unrecoverable") result.orphaned++;
+        else if (deferUnresolved || arriving.has(parentKey)) defer(worker);
         continue;
       }
       parent = found.terminal;
@@ -3328,6 +3376,7 @@ async function restoreBackgroundWorkers(session, options) {
       const launched = await options.hc(args);
       if (launched?.code !== 0) {
         console.warn("session-restore: background worker launch failed", launched?.stderr || launched?.code);
+        defer(worker);
         continue;
       }
       const appeared = await (async () => {
@@ -3341,8 +3390,10 @@ async function restoreBackgroundWorkers(session, options) {
         }
       })();
       if (appeared) result.restored++;
+      else defer(worker);
     } catch (error) {
       console.warn("session-restore: background worker launch failed", error);
+      defer(worker);
     }
   }
   return result;
@@ -3427,6 +3478,79 @@ async function relabelRestoredPanes(session, options) {
   return done;
 }
 
+/** Session identity of a saved pane's agent: the key tab matching uses. */
+function paneSessionIdentity(pane) {
+  const argv = resolvePaneArgv(pane);
+  return sessionIdentity(terminalSessionPath(pane) || terminalSessionPath({ argv }));
+}
+
+/**
+ * Verdict per saved agent session that is not running now, from its saved tab's
+ * live state. "relaunch": its live tab is a bare shell the restore starts again.
+ * "hold": the tab is held, closed by the user, or still runs an agent that has
+ * not reported its session. A workspace with no live space is absent: the
+ * restore must create it, so it contributes no verdict.
+ */
+function savedTabVerdicts(session, options) {
+  const verdicts = new Map();
+  const list = (fn) => {
+    try {
+      const value = typeof fn === "function" ? fn() : [];
+      return Array.isArray(value) ? value : [];
+    } catch {
+      return [];
+    }
+  };
+  const liveContext = {
+    panes: list(options.panes),
+    terminals: list(options.terminals),
+    agents: list(options.agents),
+  };
+  const spaces = list(options.spaces);
+  for (const ws of session.workspaces || []) {
+    const wsKey = getWorkspaceKey(ws);
+    const space = wsKey ? spaces.find((candidate) => getWorkspaceKey(candidate, liveContext) === wsKey) : null;
+    if (!space) continue;
+    // Relaunch only where the restore acts: reconcile's repeat-boot guard.
+    const mayRelaunch = (space.tabs?.length || 0) <= (ws.tabs?.length || 0);
+    for (const s of matchSavedTabs(ws, space, liveContext).saved) {
+      if (!s.session) continue;
+      const verdict = s.needsRelaunch && mayRelaunch ? "relaunch" : "hold";
+      if (verdicts.get(s.session) !== "relaunch") verdicts.set(s.session, verdict);
+    }
+  }
+  return verdicts;
+}
+
+/**
+ * Retries the workers a restore left waiting for their parent. Only workers
+ * are retried: no tab is created and no chief is relaunched, so a closed tab
+ * stays closed. A record expires after HELD_WORKER_MAX_AGE_MS; the session
+ * ledger keeps the worker either way.
+ *
+ * @returns {Promise<{ left: number, tally: { workersRestored: number, workersPending: number } }>}
+ */
+async function resumePendingWorkers(session, options) {
+  const marker = await getRestoreMarker(options);
+  const pending = Array.isArray(marker?.pendingWorkers) ? marker.pendingWorkers : [];
+  if (pending.length === 0) return { left: 0, tally: { workersRestored: 0, workersPending: 0 } };
+  if (typeof options.hc !== "function") return { left: pending.length, tally: { workersRestored: 0, workersPending: pending.length } };
+  const now = Date.now();
+  const live = pending.filter((worker) => now - (worker?.deferred_since ?? now) < HELD_WORKER_MAX_AGE_MS);
+  const result = await restoreBackgroundWorkers(
+    { workspaces: [], workers: live },
+    { ...options, deferUnresolved: true, workerWaitMs: 0 },
+  );
+  const left = result.deferred;
+  await setRestoreMarker(marker.appliedTimestamp, {
+    ...options,
+    appliedWorkspaces: marker.appliedWorkspaces,
+    appliedWorkers: marker.appliedWorkers,
+    pendingWorkers: left,
+  });
+  return { left: left.length, tally: { workersRestored: result.restored, workersPending: left.length } };
+}
+
 /**
  * Executes idempotent restoration of session workspaces.
  *
@@ -3441,7 +3565,9 @@ export async function applySessionRestore(session, options = {}) {
 
   // Idempotency check 1: Restore marker check (skip automatic restore if already restored)
   if (!options.force && !(await isRestoreNeeded(session, options))) {
-    return { success: true, spacesRestored: 0, tabsRestored: 0, skipped: true };
+    // The tab pass is settled; only workers still waiting for a parent are retried.
+    const pending = await resumePendingWorkers(session, options);
+    return { success: pending.left === 0, spacesRestored: 0, tabsRestored: 0, skipped: true, ...pending.tally };
   }
 
   let spacesRestored = 0;
@@ -3498,6 +3624,14 @@ export async function applySessionRestore(session, options = {}) {
     // index of the tab to select (null: leave focus alone, undefined: the saved
     // active index, valid because such a space was created in saved order).
     const restoredSpaces = [];
+    // Session identities already in place: live terminals now, then each tab
+    // this restore matches or creates. A second saved tab for one of them is a
+    // stale duplicate and is not created.
+    const restoredIdentities = new Set();
+    for (const terminal of currentTerminals) {
+      const key = terminalSessionKey(terminal);
+      if (key && (!terminal.state || terminal.state === "live")) restoredIdentities.add(key);
+    }
 
     for (let wIdx = 0; wIdx < candidateWorkspaces.length; wIdx++) {
       const ws = candidateWorkspaces[wIdx];
@@ -3514,7 +3648,7 @@ export async function applySessionRestore(session, options = {}) {
           spacesMatched++;
           let activeTab = null;
           try {
-            const rec = reconcileTabsIntoSpace(ws, existingSpace, liveContext, runCmd);
+            const rec = reconcileTabsIntoSpace(ws, existingSpace, liveContext, runCmd, restoredIdentities);
             tabsRestored += rec.created;
             activeTab = rec.activeLiveIndex;
           } catch (err) {
@@ -3536,6 +3670,9 @@ export async function applySessionRestore(session, options = {}) {
       const firstTabPaneKeys = Object.keys(firstTabPanes);
       const primaryPane = firstTabPaneKeys.length > 0 ? firstTabPanes[firstTabPaneKeys[0]] : null;
       const primaryArgv = resolvePaneArgv(primaryPane);
+      const primaryIdentity = paneSessionIdentity(primaryPane);
+      // A saved first tab whose session is already in place opens no second copy.
+      const primaryLaunch = primaryIdentity && restoredIdentities.has(primaryIdentity) ? undefined : primaryArgv;
       const firstFolder = primaryPane?.cwd || ws.identity_cwd || undefined;
       const firstTabTitle =
         firstTab?.custom_name ||
@@ -3595,7 +3732,7 @@ export async function applySessionRestore(session, options = {}) {
             name: ws.custom_name || undefined,
             folder: firstFolder,
             tab: firstTabTitle || undefined,
-            argv: primaryArgv || undefined,
+            argv: primaryLaunch || undefined,
             machine: ws.machine || undefined,
             focus: false,
           });
@@ -3612,6 +3749,7 @@ export async function applySessionRestore(session, options = {}) {
         tabsRestored++;
         if (wsKey) liveSpaceKeys.add(wsKey);
 
+        if (primaryIdentity) restoredIdentities.add(primaryIdentity);
         const updatedSpaces = getSpaces();
         const newlyCreatedSpace =
           (updatedSpaces || []).find((s) => !knownSpaceIds.has(s.id)) ||
@@ -3665,6 +3803,9 @@ export async function applySessionRestore(session, options = {}) {
             ? tabPrimaryPane.label
             : undefined);
 
+        // A saved tab whose session is already in place is a stale duplicate.
+        const tabIdentity = paneSessionIdentity(tabPrimaryPane);
+        if (tabIdentity && restoredIdentities.has(tabIdentity)) continue;
         try {
           runCmd("tab.new", {
             folder: tabFolder,
@@ -3673,6 +3814,7 @@ export async function applySessionRestore(session, options = {}) {
             space: spaceTargetId || undefined,
           });
           tabsRestored++;
+          if (tabIdentity) restoredIdentities.add(tabIdentity);
         } catch (err) {
           console.warn("session-restore: tab.new failed", err);
           continue;
@@ -3747,8 +3889,11 @@ export async function applySessionRestore(session, options = {}) {
     ).length;
     // Spaces that were already live count as handled: spacesRestored only
     // counts spaces this run created, so 0 does not mean nothing was applied.
-    const tally = { spacesMatched, workersRestored, workersExpected: expectedWorkers, workersOrphaned, workersSkipped, chiefsRestored };
-    if (workersRestored + workersOrphaned < expectedWorkers) {
+    // Deferred workers wait in the marker for their parent. The tab pass is
+    // settled, so the marker is written even while they wait.
+    const deferred = workerResult.deferred;
+    const tally = { spacesMatched, workersRestored, workersExpected: expectedWorkers, workersOrphaned, workersSkipped, chiefsRestored, workersDeferred: deferred.length };
+    if (workersRestored + workersOrphaned + deferred.length < expectedWorkers) {
       return { success: false, spacesRestored, tabsRestored, ...tally };
     }
 
@@ -3759,6 +3904,7 @@ export async function applySessionRestore(session, options = {}) {
         ...options,
         appliedWorkspaces: candidateWorkspaces.length,
         appliedWorkers: workersRestored + workersOrphaned,
+        pendingWorkers: deferred,
       });
     }
 
@@ -3771,7 +3917,7 @@ export async function applySessionRestore(session, options = {}) {
     }
 
     return {
-      success: true,
+      success: deferred.length === 0,
       spacesRestored,
       tabsRestored,
       ...tally,

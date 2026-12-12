@@ -1278,9 +1278,9 @@ test("the marker blocks automatic restore on re-init but not a manual restore", 
   const olderSession = { ...session, timestamp: sessionTimestamp - 5000 };
   assert.equal(await isRestoreNeeded(olderSession, markerOptions), false, "Marker blocks older session restore");
 
-  // Automatic check with newer session timestamp -> allowed!
+  // A save after an applied restore is newer by definition; the live state decides, not the clock.
   const newerSession = { ...session, timestamp: sessionTimestamp + 5000 };
-  assert.equal(await isRestoreNeeded(newerSession, markerOptions), true, "Newer session timestamp is allowed");
+  assert.equal(await isRestoreNeeded(newerSession, markerOptions), false, "Newer session timestamp alone does not reopen the restore");
 
   // Manual restore (force: true) -> NEVER blocked by marker!
   assert.equal(await isRestoreNeeded(session, { ...markerOptions, force: true }), true, "Manual restore (force: true) is not blocked");
@@ -1627,12 +1627,12 @@ test("setRestoreMarker persists through injected host storage APIs and getRestor
   });
   assert.equal(viaString.appliedTimestamp, 42);
 
-  // The persisted marker gates automatic restore for applied and older
-  // sessions but never for newer ones.
+  // The persisted marker gates automatic restore; the clock does not reopen it.
+  // Only live state (checked in isRestoreNeeded) can require a new restore.
   const session = { workspaces: [{ name: "ws-1" }], timestamp: sessionTimestamp };
   assert.equal(await isRestoreNeeded(session, opts), false);
   assert.equal(await isRestoreNeeded({ ...session, timestamp: sessionTimestamp - 5000 }, opts), false);
-  assert.equal(await isRestoreNeeded({ ...session, timestamp: sessionTimestamp + 5000 }, opts), true);
+  assert.equal(await isRestoreNeeded({ ...session, timestamp: sessionTimestamp + 5000 }, opts), false);
 
   // Clearing neutralizes both stores; host file stores that cannot delete
   // get a "null" payload which the reader rejects.
