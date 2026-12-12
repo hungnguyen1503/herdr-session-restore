@@ -1475,20 +1475,14 @@ export async function discoverWorkerSession(terminal, options = {}) {
  * @param {Map<string, object>} paneSessions extended with carried pane records
  */
 function carryLivePanes(workspaces, previous, terminalMap, paneTerminalIds, paneSessions, { carryAgents = false } = {}) {
+  // Carrying is teardown-only. While the app runs the host's tab list is the
+  // truth: a tab missing from it was closed, even when its terminal lives on
+  // (core keeps it). Carrying it from the previous save resurrected closed tabs
+  // on every save, and each carried copy was then carried again.
+  if (!carryAgents) return;
   const isLive = (address) => {
     const terminal = terminalMap.get(address);
     return Boolean(terminal) && (!terminal.state || terminal.state === "live");
-  };
-  // A carried pane is one the host dropped while its terminal lives on. A
-  // terminal that now runs only a shell, with no session of its own, is not
-  // the agent that pane recorded: outside a final shutdown (where agents are
-  // gone by design) it is a leftover shell, and its tab must not come back.
-  const runsOwnSession = (rec) => {
-    const terminal = terminalMap.get(rec.terminal);
-    if (!carryAgents && rec?.agent_session?.value && isIdleShell(terminal?.foreground?.name) && !terminalSessionKey(terminal)) {
-      return false;
-    }
-    return true;
   };
   // A session already shown by a captured pane (or by an earlier carried tab)
   // is the same conversation: a second tab for it is a stale duplicate.
@@ -1510,7 +1504,6 @@ function carryLivePanes(workspaces, previous, terminalMap, paneTerminalIds, pane
           rec?.terminal &&
           !paneTerminalIds.has(rec.terminal) &&
           isLive(rec.terminal) &&
-          runsOwnSession(rec) &&
           !(rec.agent_session?.value && claimedSessions.has(sessionKey(rec.agent_session.value))),
       );
       if (kept.length === 0) continue;
@@ -3299,6 +3292,8 @@ async function restoreBackgroundWorkers(session, options) {
     result.chiefsRestored++;
     arriving.add(key);
     parentLookups.delete(key);
+    const arrived = await awaitArrival(key, spec.terminal_address, options);
+    await retireSupersededShell(spec.terminal_address, arrived, spec.labels, options, currentTerminals());
     return true;
   };
 
@@ -3385,12 +3380,14 @@ async function restoreBackgroundWorkers(session, options) {
           const live = currentTerminals().find(
             (terminal) => isLive(terminal) && underParent(terminal) && terminalSessionKey(terminal) === workerKey,
           );
-          if (live || Date.now() >= until) return Boolean(live);
+          if (live || Date.now() >= until) return live ?? null;
           await sleep(100);
         }
       })();
-      if (appeared) result.restored++;
-      else defer(worker);
+      if (appeared) {
+        result.restored++;
+        await retireSupersededShell(worker.terminal_address, appeared, worker.labels, options, currentTerminals());
+      } else defer(worker);
     } catch (error) {
       console.warn("session-restore: background worker launch failed", error);
       defer(worker);
@@ -3467,6 +3464,9 @@ async function relabelRestoredPanes(session, options) {
       try {
         await options.hc(["label", address, ...labels]);
         await options.hc(["keep", address]);
+        if (rec.terminal && rec.terminal !== address) {
+          await retireSupersededShell(rec.terminal, matches[0], rec.labels, options, live);
+        }
         done++;
       } catch (error) {
         console.warn("session-restore: relabelling a restored terminal failed", address, error);
@@ -3476,6 +3476,109 @@ async function relabelRestoredPanes(session, options) {
     await sleep(100);
   }
   return done;
+}
+
+/**
+ * Waits for the one live terminal that carries a session to appear, excluding
+ * the superseded husk. Ambiguous (several matches) or absent: null.
+ *
+ * @param {string} key session key
+ * @param {string|null} supersededAddress
+ * @param {object} options
+ * @returns {Promise<any|null>}
+ */
+async function awaitArrival(key, supersededAddress, options) {
+  const getTerminals = typeof options.terminals === "function" ? options.terminals : () => [];
+  const waitMs = Number.isFinite(options.workerWaitMs) ? options.workerWaitMs : 10000;
+  const until = Date.now() + waitMs;
+  while (true) {
+    let all = [];
+    try {
+      all = getTerminals() || [];
+    } catch {}
+    const matches = all.filter(
+      (t) => (!t.state || t.state === "live") && t.address !== supersededAddress && terminalSessionKey(t) === key,
+    );
+    if (matches.length > 0 || Date.now() >= until) return matches.length === 1 ? matches[0] : null;
+    await sleep(100);
+  }
+}
+
+/** Labels of one terminal from `hc get`, or null when they cannot be read. */
+async function labelsOf(address, options) {
+  try {
+    const result = await options.hc(["get", address, "--json"]);
+    if (result?.code !== 0) return null;
+    const detail = JSON.parse(result.stdout);
+    return detail?.labels && typeof detail.labels === "object" ? detail.labels : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Retires a superseded husk once its replacement is proven live. Core keeps the
+ * husk's labels through recovery, so after a power cut it shows as a labelled
+ * bare shell beside the replacement: a duplicate row. Positive identity is
+ * required before it is killed and removed: the husk still carries every saved
+ * label the replacement was launched with, and the replacement's
+ * session-restore.from label names this husk. Otherwise only keep is released.
+ *
+ * @param {string|null} address terminal the restored record came from
+ * @param {any|null} replacement live terminal that carries the restored session
+ * @param {Record<string, string>|undefined} labels labels the record was saved with
+ * @param {object} options
+ * @param {any[]} terminals current host terminal listing
+ * @returns {Promise<boolean>} true when the husk was released (keep off)
+ */
+async function retireSupersededShell(address, replacement, labels, options, terminals) {
+  const released = await releaseSupersededShell(address, options, terminals);
+  if (!released || !replacement?.address || replacement.address === address) return released;
+  const expected = Object.entries(labels || {});
+  if (expected.length === 0) return released;
+  const husk = await labelsOf(address, options);
+  const next = await labelsOf(replacement.address, options);
+  if (!husk || !next) return released;
+  if (!expected.every(([key, value]) => husk[key] === value)) return released;
+  if (next["session-restore.from"] !== address) return released;
+  try {
+    const killed = await options.hc(["kill", address]);
+    if (killed?.code !== 0) return released;
+    const removed = await options.hc(["rm", address]);
+    if (removed?.code !== 0) console.warn("session-restore: removing retired shell failed", address);
+  } catch (error) {
+    console.warn("session-restore: retiring superseded shell failed", address, error);
+  }
+  return true;
+}
+
+/**
+ * Releases a superseded husk from core keep. Core recovers a kept terminal in
+ * place after a power cut, but only as a bare shell: its agent is gone and the
+ * restore has launched a replacement under the current parent. Left kept, the
+ * husk is recovered again at every power cut, so the shell chain grows with
+ * each restart. Only a live, idle, unpaned shell with no session is released,
+ * and it is never closed: the terminal stays as the user left it.
+ *
+ * @param {string|null} address terminal the restored record came from
+ * @param {{ hc?: Function, panes?: Function }} options
+ * @param {any[]} terminals current host terminal listing
+ * @returns {Promise<boolean>} true when keep was released
+ */
+async function releaseSupersededShell(address, options, terminals) {
+  if (!address || typeof options.hc !== "function") return false;
+  const terminal = terminals.find((t) => t?.address === address);
+  if (!terminal || (terminal.state && terminal.state !== "live") || terminalSessionKey(terminal)) return false;
+  if (!isIdleShell(terminal.foreground?.name)) return false;
+  const paned = typeof options.panes === "function" ? options.panes() || [] : [];
+  if (paned.some((pane) => pane?.terminal === address)) return false;
+  try {
+    const result = await options.hc(["keep", address, "--off"]);
+    return result?.code === 0;
+  } catch (error) {
+    console.warn("session-restore: releasing superseded shell failed", address, error);
+    return false;
+  }
 }
 
 /** Session identity of a saved pane's agent: the key tab matching uses. */

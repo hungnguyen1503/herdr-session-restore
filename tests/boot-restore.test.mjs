@@ -199,7 +199,9 @@ test("power cycle: panes dropped while terminals live on stay saved, then boot r
   assert.equal(eroded.workers.length, 1, "worker under a carried chief still resolves its parent");
   assert.equal(eroded.workers[0].parent_session, chiefSession(1));
 
-  // A terminal that really ended is a deliberate close and is not carried.
+  // A periodic save trusts the host tab list: tab2 and tab3 are gone from it,
+  // so they stay closed even though core still reports their terminals live.
+  // Only a teardown capture (carryAgents) carries dropped tabs.
   const closed = await captureSession(
     live.spaces,
     live.panes,
@@ -208,7 +210,7 @@ test("power cycle: panes dropped while terminals live on stay saved, then boot r
     [],
     { homeDir: home, previousSession: good },
   );
-  assert.deepEqual(closed.workspaces[0].tabs.map((tab) => tab.id), ["tab1", "tab2"]);
+  assert.deepEqual(closed.workspaces[0].tabs.map((tab) => tab.id), ["tab1"]);
 
   // Disk round trip, then a fresh boot: one pristine space, nothing else.
   const file = path.join(home, "session.json");
